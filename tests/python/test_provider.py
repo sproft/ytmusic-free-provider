@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 import types
 from unittest.mock import MagicMock
@@ -1798,9 +1799,11 @@ def test_search_artist_dispatches_with_artists_filter(provider):
 
 
 def test_search_track_dispatches_with_songs_then_videos_filter(provider):
-    """A track search runs the songs filter and then the videos filter: the
-    songs tab only sees the YTM catalog, so live recordings and other plain
-    YouTube uploads would otherwise never surface (issue #77)."""
+    """A track search runs the songs filter and the videos filter: the songs
+    tab only sees the YTM catalog, so live recordings and other plain YouTube
+    uploads would otherwise never surface (issue #77). The calls run
+    concurrently, so only the set is fixed; ranking songs above videos is
+    covered by test_search_merges_videos_below_catalog_songs."""
     captured = []
 
     def _search(query, filter, limit):
@@ -1811,7 +1814,7 @@ def test_search_track_dispatches_with_songs_then_videos_filter(provider):
     mock.search = _search
     provider._ytmusic = mock
     asyncio.run(provider.search("foo", [MediaType.TRACK], limit=3))
-    assert captured == ["songs", "videos"]
+    assert sorted(captured) == ["songs", "videos"]
 
 
 def test_search_without_tracks_never_calls_videos_filter(provider):
@@ -1829,15 +1832,16 @@ def test_search_without_tracks_never_calls_videos_filter(provider):
     asyncio.run(
         provider.search("foo", [MediaType.ARTIST, MediaType.PLAYLIST], limit=3)
     )
-    assert captured == ["artists", "playlists"]
+    assert sorted(captured) == ["artists", "playlists"]
 
 
 def test_search_multi_type_runs_filtered_call_per_type(provider):
     """Multi-type search issues one filtered call per type, not one unfiltered
     call. An unfiltered YTM search skews to songs/videos, so artists and
-    playlists rarely surface (issue #18). The extra videos pass for tracks
-    (issue #77) always runs last, so catalog songs rank above videos in the
-    merged track list."""
+    playlists rarely surface (issue #18). The calls run concurrently, so the
+    order they start in is not fixed; the extra videos pass for tracks
+    (issue #77) still merges last, see
+    test_search_merges_videos_below_catalog_songs."""
     captured = []
 
     def _search(query, filter, limit):
@@ -1854,8 +1858,33 @@ def test_search_multi_type_runs_filtered_call_per_type(provider):
             limit=3,
         )
     )
-    assert captured == ["artists", "albums", "songs", "playlists", "videos"]
+    assert sorted(captured) == ["albums", "artists", "playlists", "songs", "videos"]
     assert None not in captured
+
+
+def test_search_runs_filtered_calls_concurrently(provider):
+    """The per-type calls run side by side, not one after another: each is a
+    full YTM round trip (about a second, more behind a proxy), so a six-filter
+    voice search spent five to ten seconds just waiting. A barrier that every
+    call must reach before any may return only clears when all are in flight."""
+    filters = ["artists", "albums", "songs", "playlists", "videos"]
+    barrier = threading.Barrier(len(filters), timeout=5)
+
+    def _search(query, filter, limit):
+        barrier.wait()
+        return []
+
+    mock = MagicMock()
+    mock.search = _search
+    provider._ytmusic = mock
+    asyncio.run(
+        provider.search(
+            "foo",
+            [MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK, MediaType.PLAYLIST],
+            limit=3,
+        )
+    )
+    assert not barrier.broken
 
 
 def test_search_one_failing_filter_does_not_sink_others(provider):
