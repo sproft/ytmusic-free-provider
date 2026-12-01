@@ -1730,16 +1730,22 @@ class YoutubeMusicFreeProvider(MusicProvider):
         if MediaType.TRACK in media_types:
             filters.append(SEARCH_FILTER_VIDEOS)
 
+        # Each filter is a full YTM round trip, so they run concurrently;
+        # gather keeps the results in filter order, which the songs-before-
+        # videos ranking below relies on. return_exceptions keeps categories
+        # independent: one failing filter must not sink the others.
+        outcomes = await asyncio.gather(
+            *(_search_type(ytm_filter) for ytm_filter in filters),
+            return_exceptions=True,
+        )
         results: list[tuple[str, dict]] = []
-        for ytm_filter in filters:
-            # Keep categories independent: one failing filter must not sink
-            # the others.
-            try:
-                results.extend(
-                    (ytm_filter, item) for item in await _search_type(ytm_filter)
-                )
-            except Exception as err:  # noqa: BLE001
-                self.logger.debug("search filter %s failed: %s", ytm_filter, err)
+        for ytm_filter, outcome in zip(filters, outcomes):
+            if isinstance(outcome, Exception):
+                self.logger.debug("search filter %s failed: %s", ytm_filter, outcome)
+                continue
+            if isinstance(outcome, BaseException):  # cancellation is not a failed filter
+                raise outcome
+            results.extend((ytm_filter, item) for item in outcome)
 
         # Tracks are collected per pass instead of straight into the result.
         # Music Assistant truncates the merged track list to `limit` before it
