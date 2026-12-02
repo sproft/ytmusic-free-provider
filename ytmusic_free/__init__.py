@@ -24,7 +24,7 @@ from __future__ import annotations
 # never reach an install. And Music Assistant would throw it away anyway:
 # ProviderManifest has no version field and mashumaro drops unknown keys, so the
 # manifest object handed to the provider never carries one. See issue #68.
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 
 import asyncio
 import importlib
@@ -87,7 +87,7 @@ from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.util import infer_album_type, install_package, parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider
 
-from .playback_cookies import load_playback_cookies
+from .playback_cookies import load_playback_cookies, parse_cookie_header
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -215,6 +215,20 @@ RADIO_PLAYLIST_LIMIT = 100
 # playback and refill, so it only ever affects what you are looking at, never
 # what you are hearing. Same figure the official ytmusic provider uses.
 PLAYLIST_TRACKS_CACHE_TTL = 3 * 3600
+
+# Stored as the cache checksum on the playlist lookups (get_playlist,
+# get_playlist_tracks). Music Assistant treats an entry whose checksum differs
+# as a miss, so bumping this whenever a change alters what either lookup
+# returns (how _parse_playlist reads a playlist, or which tracks
+# get_playlist_tracks lists) retires each old entry on its next lookup instead
+# of at the end of PLAYLIST_TRACKS_CACHE_TTL. Without it a fix can stay
+# invisible on a live install for hours: the empty ids fixed below kept being
+# served from the cache until they expired, and Music Assistant serves an
+# expired entry once more before it refreshes.
+# 2: keep the requested playlist id when the detail payload omits it, and fill
+#    from yt-dlp when YouTube Music lists entries but none of them is playable
+#    (issue #103).
+PLAYLIST_CACHE_VERSION = "2"
 
 # Catalogue metadata: an album's title, artwork and release year do not change
 # after it is published, and an artist's discography changes a few times a year
@@ -386,6 +400,8 @@ DURATION_WORDS_RE = re.compile(
 
 CONF_AUTH_TYPE = "auth_type"
 CONF_COOKIE = "cookie_header"
+CONF_COOKIE_PLAYBACK_FALLBACK = "cookie_playback_fallback"
+COOKIE_PLAYBACK_TTL = 3600
 CONF_BRAND_ACCOUNT = "brand_account"
 CONF_AUTH_USER = "auth_user"
 CONF_PREFER_AUDIO_QUALITY = "prefer_audio_quality"
@@ -1144,6 +1160,18 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             "from any request. Must contain __Secure-3PAPISID.",
         ),
         ConfigEntry(
+            key=CONF_COOKIE_PLAYBACK_FALLBACK,
+            type=ConfigEntryType.BOOLEAN,
+            label="Use browser cookie when anonymous playback is blocked",
+            default_value=False,
+            required=False,
+            depends_on=CONF_AUTH_TYPE,
+            depends_on_value=AUTH_TYPE_COOKIE,
+            description="Retry with your verified cookie only when YouTube asks to confirm "
+            "you are not a bot, then use it for one hour. Personal account index 0 only. "
+            "Using your account for playback can expose it to YouTube restrictions.",
+        ),
+        ConfigEntry(
             key=CONF_BRAND_ACCOUNT,
             type=ConfigEntryType.STRING,
             label="Brand account ID (optional)",
@@ -1260,6 +1288,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
     # does not garbage collect it mid-request.
     _ai_blocklist_task: object = None
     _authenticated: bool = False
+    _cookie_playback_until: float = 0.0
     # Cache key for the home feed: "<brand account>:<account index>", set once
     # cookie auth succeeds. Music Assistant keys cache entries per instance on
     # the method's arguments, so without it switching the brand account or the
@@ -1305,6 +1334,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
         # "whatever main was on the day I installed". Logged rather than read
         # from the manifest because Music Assistant drops the key. Issue #68.
         self.logger.info("YouTube Music (Free) provider version %s", __version__)
+        self._cookie_playback_until = 0.0
         logging.getLogger("yt_dlp").setLevel(logging.WARNING)
         await self._install_packages()
         await self._purge_legacy_auth_file()
@@ -1613,13 +1643,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
         """
         import hashlib
 
-        if "__Secure-3PAPISID" not in cookie:
-            raise ValueError("Cookie must contain __Secure-3PAPISID")
-        cookie_names = {
-            part.strip().split("=", 1)[0]
-            for part in cookie.split(";")
-            if "=" in part
-        }
+        cookies = parse_cookie_header(cookie)
+        cookie = "; ".join(f"{name}={value}" for name, value in cookies.items())
+        cookie_names = set(cookies)
         missing = [c for c in RECOMMENDED_AUTH_COOKIES if c not in cookie_names]
         if missing:
             self.logger.warning(
@@ -1630,15 +1656,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 ", ".join(missing),
             )
         # Extract SAPISID from cookie
-        sapisid = None
-        for part in cookie.split(";"):
-            part = part.strip()
-            if part.startswith("SAPISID="):
-                sapisid = part.split("=", 1)[1]
-                break
-            if part.startswith("__Secure-3PAPISID="):
-                sapisid = part.split("=", 1)[1]
-                break
+        sapisid = cookies.get("SAPISID") or cookies.get("__Secure-3PAPISID")
         if not sapisid:
             raise ValueError("Could not extract SAPISID from cookie")
         # Compute SAPISIDHASH — ytmusicapi needs this in the Authorization header
@@ -2270,7 +2288,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
             podcast_id or episode_obj.get("playlistId") or "unknown",
         )
 
-    @use_cache(PLAYLIST_TRACKS_CACHE_TTL, allow_expired_cache=True)
+    @use_cache(
+        PLAYLIST_TRACKS_CACHE_TTL,
+        allow_expired_cache=True,
+        cache_checksum=PLAYLIST_CACHE_VERSION,
+    )
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
         """Get full playlist details by id."""
         try:
@@ -2279,7 +2301,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
             )
             if not playlist_obj:
                 raise MediaNotFoundError(f"Playlist {prov_playlist_id} not found")
-            return self._parse_playlist(playlist_obj)
+            # Search rows hand us the browse form ("VLPL..."), while payloads
+            # that do carry an id, the home feed and the library listing all
+            # use the bare one. Strip it so a playlist keeps one id whichever
+            # shape YouTube served; a "VL" id would never match the bare id
+            # the library sync reports.
+            return self._parse_playlist(
+                playlist_obj, fallback_id=_strip_browse_prefix(prov_playlist_id)
+            )
         except MediaNotFoundError:
             raise
         except Exception as err:  # noqa: BLE001 - degrade to the yt-dlp fallback
@@ -2398,7 +2427,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
             )
         return self._drop_ai_tracks(result, f"mix {playlist_id}")
 
-    @use_cache(PLAYLIST_TRACKS_CACHE_TTL, allow_expired_cache=True)
+    @use_cache(
+        PLAYLIST_TRACKS_CACHE_TTL,
+        allow_expired_cache=True,
+        cache_checksum=PLAYLIST_CACHE_VERSION,
+    )
     async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
         """Return playlist tracks for the given playlist id.
 
@@ -2454,8 +2487,15 @@ class YoutubeMusicFreeProvider(MusicProvider):
             # "LM" because YouTube's reported count includes unavailable
             # entries, so every liked-songs fetch warned about a "missing"
             # playlist that was read just fine (issue #82).
+            #
+            # "Nothing parsed" counts as empty, whatever the raw list holds.
+            # YouTube Music can list every entry of a playlist greyed out
+            # (videoId None, isAvailable False) while youtube.com plays the
+            # same videos: all 42 episodes of the playlist in issue #103. The
+            # raw count then matches trackCount, so the undercount test alone
+            # never fired and the playlist stayed empty.
             if not _is_private_playlist_id(prov_playlist_id) and (
-                not tracks_raw
+                not result
                 or (expected_count is not None and len(tracks_raw) < expected_count)
             ):
                 # A radio id cannot be opened without a seed video. When we
@@ -3807,18 +3847,22 @@ class YoutubeMusicFreeProvider(MusicProvider):
         return self._drop_ai_items(tracks, source)
 
     async def _get_stream_format(self, item_id: str) -> dict[str, Any]:
-        """Extract audio using the selected session, or anonymously."""
+        """Prefer anonymous audio, with an explicit verified-cookie bot fallback."""
 
         prefer_quality = self._prefer_quality
         cookie_header = (
             (self.config.get_value(CONF_COOKIE) or "").strip()
-            if self.config and self.config.get_value(CONF_AUTH_TYPE) == AUTH_TYPE_COOKIE
+            if self.config and self._authenticated
+            and self.config.get_value(CONF_AUTH_TYPE) == AUTH_TYPE_COOKIE
+            and self.config.get_value(CONF_COOKIE_PLAYBACK_FALLBACK) is True
+            and not self.config.get_value(CONF_BRAND_ACCOUNT)
+            and self._configured_auth_user() == 0
             else ""
         )
         # Defensive: strip any trim suffix so yt-dlp always sees a bare video id.
         video_id, _, _ = _split_track_id(item_id)
 
-        def _extract() -> dict[str, Any]:
+        def _extract(cookie: str = "") -> dict[str, Any]:
             if self._yt_dlp_module is None:
                 self._yt_dlp_module = importlib.import_module("yt_dlp")
             yt_dlp = self._yt_dlp_module
@@ -3849,22 +3893,29 @@ class YoutubeMusicFreeProvider(MusicProvider):
             ydl_opts = {
                 "quiet": True,
                 "no_warnings": True,
-                # Deliberately no "player_client" pin. It is tempting to name the
-                # clients that work without an account, but no single list is valid
-                # across the yt-dlp range the manifest allows: android_vr does not
-                # exist in 2024.01, and android_music was removed by 2026.07, where
-                # the remaining android/ios clients are GVS PO-token gated and yield
-                # no usable anonymous formats at all. yt-dlp's own defaults track
-                # that moving target for us, so let them. See PR #44.
                 "extractor_args": {
                     "youtube": {
                         "skip": ["translated_subs", "dash"]
                     },
                 },
             }
+            # Anonymous playback deliberately has no "player_client" pin. It is
+            # tempting to name the clients that work without an account, but no
+            # single list is valid across the yt-dlp range the manifest allows:
+            # android_vr does not exist in 2024.01, and android_music was removed
+            # by 2026.07, where the remaining android/ios clients are GVS PO-token
+            # gated and yield no usable anonymous formats at all. yt-dlp's own
+            # defaults track that moving target for us, so let them. See PR #44.
+            if cookie:
+                # Signed-in web_embedded URLs can stop at ~1 MiB without a PO token.
+                # Keep yt-dlp's evolving defaults, excluding that client (yt-dlp #17989).
+                ydl_opts["extractor_args"]["youtube"]["player_client"] = [
+                    "default", "-web_embedded"
+                ]
+                ydl_opts["extractor_args"]["youtube"]["skip"].append("hls")
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 try:
-                    load_playback_cookies(ydl, cookie_header)
+                    load_playback_cookies(ydl, cookie)
                 except ValueError as err:
                     raise UnplayableMediaError(str(err)) from None
                 try:
@@ -3874,6 +3925,12 @@ class YoutubeMusicFreeProvider(MusicProvider):
 
                 if not info or "formats" not in info:
                     raise UnplayableMediaError(f"No formats found for {video_id}")
+                if cookie:
+                    info["formats"] = [
+                        fmt for fmt in info["formats"] if str(fmt.get("format_id")) != "141"
+                    ]
+                    if not info["formats"]:
+                        raise UnplayableMediaError("No non-Premium audio formats found")
 
                 # Rank by bitrate, never by container. A bare container name like
                 # "m4a" outranks bitrate in a yt-dlp selector, and on a free account
@@ -3921,6 +3978,30 @@ class YoutubeMusicFreeProvider(MusicProvider):
 
                 return stream_format
 
+        if cookie_header and time.monotonic() < self._cookie_playback_until:
+            try:
+                return await asyncio.to_thread(_extract, cookie_header)
+            except Exception:
+                self._cookie_playback_until = 0.0
+                self.logger.warning("Cookie playback failed; trying anonymous playback")
+            return await asyncio.to_thread(_extract)
+
+        self._cookie_playback_until = 0.0
+        try:
+            return await asyncio.to_thread(_extract)
+        except UnplayableMediaError as error:
+            message = str(error).lower()
+            if not cookie_header or "sign in to confirm" not in message or "not a bot" not in message:
+                raise
+            try:
+                result = await asyncio.to_thread(_extract, cookie_header)
+            except Exception:
+                # Keep cookie errors out of logs and public errors; the anonymous
+                # failure is the actionable one and contains no account credentials.
+                self.logger.warning("Cookie playback retry failed; trying anonymous playback")
+            else:
+                self._cookie_playback_until = time.monotonic() + COOKIE_PLAYBACK_TTL
+                return result
         return await asyncio.to_thread(_extract)
 
     def _catalog_audio_format(self) -> AudioFormat:
@@ -4150,13 +4231,32 @@ class YoutubeMusicFreeProvider(MusicProvider):
             artist.metadata.images = self._parse_thumbnails(artist_obj["thumbnails"])
         return artist
 
-    def _parse_playlist(self, playlist_obj: dict, *, keep_small_frame: bool = False) -> Playlist:
+    def _parse_playlist(
+        self,
+        playlist_obj: dict,
+        *,
+        keep_small_frame: bool = False,
+        fallback_id: str | None = None,
+    ) -> Playlist:
         """Parse a YTM playlist dict into a Playlist model object.
 
         ``keep_small_frame`` is for home feed cards (issue #96). Elsewhere a
         playlist whose only cover is a video frame gets Music Assistant's
         generated collage instead, but a recommendation card gets no collage,
         so there the frame beats no artwork at all.
+
+        ``fallback_id`` supplies the id when the payload carries none.
+        ``get_playlist()`` returns detail objects with ``"id": None`` and no
+        ``playlistId`` or ``browseId`` whenever the header's play button
+        carries no ``watchEndpoint``, which is the only place ytmusicapi reads
+        the id from. Measured in November 2026 on two header shapes: a
+        ``watchPlaylistEndpoint`` button, served when no entry on the first
+        page is playable (issue #103), and a play-first header without a
+        ``playNavigationEndpoint``, served to some visitor sessions for
+        ordinary playlists. The resulting empty item id made the item
+        unplayable: Music Assistant resolved the URI to ``<provider>://playlist/``
+        and then raised "No playable items found", and importing it into the
+        library failed on an ``assert item_id``.
         """
         # ytmusicapi uses different key names depending on context:
         #   get_playlist()  → "id"
@@ -4165,7 +4265,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
         playlist_id = (
             playlist_obj.get("id")
             or playlist_obj.get("playlistId")
-            or playlist_obj.get("browseId", "")
+            or playlist_obj.get("browseId")
+            or fallback_id
+            or ""
         )
         # ytmusicapi sends the title as None when a home feed card has none.
         playlist_name = playlist_obj.get("title") or "Unknown Playlist"

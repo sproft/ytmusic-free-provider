@@ -12,7 +12,7 @@ An independent, community-built provider that adds free YouTube Music streaming 
 | `ytmusicapi` | Search, metadata, and library sync (optional auth) |
 | `yt-dlp` | Extract direct audio stream URLs and playlist tracks |
 
-Audio stream URLs use the configured browser cookie when authentication is set to **Browser cookie**; **None (anonymous)** leaves extraction anonymous. Each extraction uses a separate, in-memory cookie jar scoped to HTTPS YouTube requests. Cookies are neither written to a file nor forwarded as a global header to media CDN hosts. This also applies when an expired audio URL is refreshed. YouTube's internal client selection is left to yt-dlp's defaults rather than pinned here, because the clients that work keep changing.
+Audio stream URLs are resolved without a login. Which of YouTube's internal clients does that resolving is left to yt-dlp's own defaults rather than pinned here, because the client that works anonymously keeps moving: the Android Music client this provider originally named has since been removed from yt-dlp entirely, and the Android and iOS clients now require a PO token, which an anonymous session cannot supply. yt-dlp tracks that target for us. This is the same general approach used by NewPipe and SimpMusic on Android.
 
 For playlists, `yt-dlp` is used as a fallback when `ytmusicapi` cannot parse the unauthenticated playlist response from YouTube, ensuring playlists work without a login.
 
@@ -121,7 +121,7 @@ Note the `sh -s --` separator, as with the watcher installer below; `curl ... | 
 
 > **No Docker in your shell?** On Home Assistant OS the watcher add-on route does not need Docker in your terminal: run `install_watcher_addon.sh` (see below), then install and start the **Provider Watcher** local add-on with Protection mode off. It injects the provider for you and keeps it installed across restarts.
 
-Then jump to step 4 below to add the provider in the MA UI, and see [WATCHER_ADDON.md](WATCHER_ADDON.md) (or the quick installer further down) to make the install survive HA restarts.
+Then jump to step 4 below to add the music source in the MA UI, and see [WATCHER_ADDON.md](WATCHER_ADDON.md) (or the quick installer further down) to make the install survive HA restarts.
 
 ### Manual install
 
@@ -162,9 +162,9 @@ docker restart "$MA"
 
 > **Important:** Restarting MA from the Home Assistant UI recreates the container from its image, wiping any files you copied in. Always use `docker restart` to preserve the provider files.
 
-### 4. Add the provider in MA
+### 4. Add the music source in MA
 
-Go to **Settings → Apps → Add** in the MA UI. You should see **"YouTube Music (Free)"** listed. No credentials are required for basic playback.
+Go to **Settings → Music sources → Add** in the MA UI. You should see **"YouTube Music (Free)"** listed there (it is a music source, so it does not appear under player providers). No credentials are required for basic playback.
 
 ### Adding more than one account
 
@@ -341,6 +341,11 @@ playlist links.)
 - yt-dlp may need updating: run `pip install -U yt-dlp` inside the MA container.
 - Some tracks are region-locked or removed and cannot be streamed.
 
+**YouTube asks to confirm you are not a bot**
+- With **Browser cookie**, you can enable **Use browser cookie when anonymous playback is blocked**. It is off by default and only retries this specific bot check with a cookie verified at startup. A successful retry allows cookie playback for one hour; other failures do not activate it. Cookie failures return to anonymous playback.
+- This is only supported for a personal account with account index 0. Brand accounts and other account indices still play anonymously because yt-dlp cannot select those identities from these settings.
+- Using an authenticated account for unofficial playback can expose it to restrictions or suspension by YouTube. Enable the fallback only if you accept that account risk; it does not guarantee protection. Cookies stay in memory and are sent only to YouTube over HTTPS, not as a global media-CDN header.
+
 **Tracks skipped with `ytmusic is not available`**
 - Some third-party tools (for example [Beatify](https://github.com/mholzi/beatify)) hand the server links in the form `ytmusic://track/<id>`. The server routes a media link by its scheme prefix, and `ytmusic://` belongs to the official premium YouTube Music provider. When that provider is not installed, the queue drops the item and logs `Skipping ytmusic://track/<id>: ytmusic is not available`.
 - Rewrite the prefix to this provider's scheme, `ytmusic_free://track/<id>`, and the link resolves here. A track id is the raw YouTube video id and is identical on both providers, so the swap points at the same song. This is safe for `track/` links only. Album, artist, and playlist ids live in separate namespaces and will not map across.
@@ -349,6 +354,8 @@ playlist links.)
 **Playlist shows "No playable items found"**
 - Ensure you are on the latest version of this provider (playlist support uses a yt-dlp fallback added after the initial release).
 - Very large playlists may take a few seconds to load as yt-dlp fetches the track list.
+- If the playlist still lists and opens in the UI but its URI ends at `playlist/` with nothing after it, YouTube's detail response carried no playlist id and earlier versions parsed that into an empty one. Which playlists that hits depends on the page layout YouTube serves, so a playlist can fail one day and work the next. 1.2.4 keeps the id the request was made with, and cached playlist lookups from older versions are refetched on first use, so no manual cache clear is needed.
+- If YouTube Music shows every entry of a playlist greyed out while the videos play on youtube.com, 1.2.4 reads the track list from YouTube's playlist page through yt-dlp instead, the same fallback that already fills in playlists YouTube Music returns incomplete. Background: [#103](https://github.com/sproft/ytmusic-free-provider/issues/103).
 
 **Album release years, and how often this provider calls YouTube**
 - Catalogue lookups (albums, artists, tracks, playlists) are cached: albums and tracks for 30 days, artists for 7, song radio for 1 day, playlists for 3 hours. Nothing about a released album changes, and the previous behaviour of re-fetching on every render was both slow and a good way to get rate-limited.
