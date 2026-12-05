@@ -60,9 +60,11 @@ def _consume(agen) -> list:
     return asyncio.run(run())
 
 
-def _authed(provider, *, songs=(), uploads=(), playlists=()) -> MagicMock:
+def _authed(provider, *, songs=(), uploads=(), playlists=(), sync_uploads=True) -> MagicMock:
     provider._authenticated = True
-    provider._cookie = COOKIE
+    provider._sync_uploads = sync_uploads
+    # handle_async_init keeps the cookie only while the uploads option is on.
+    provider._cookie = COOKIE if sync_uploads else ""
     client = MagicMock()
     client.get_library_songs = MagicMock(return_value=list(songs))
     client.get_library_upload_songs = MagicMock(return_value=list(uploads))
@@ -88,6 +90,44 @@ def test_library_tracks_include_uploads(provider):
     mapping = next(iter(upload.provider_mappings))
     assert mapping.is_unique is True
     assert mapping.audio_format.content_type == ytmusic_free.ContentType.M4A
+
+
+def test_uploads_are_off_by_default():
+    from ytmusic_free import CONF_SYNC_UPLOADS, _build_config_entries
+
+    entry = next(e for e in _build_config_entries() if e.key == CONF_SYNC_UPLOADS)
+    assert entry.default_value is False
+    assert entry.depends_on == ytmusic_free.CONF_AUTH_TYPE
+
+
+def test_option_off_means_no_uploads_anywhere(provider):
+    client = _authed(
+        provider,
+        songs=[_song("cat1")],
+        uploads=[_upload("up1")],
+        playlists=[{"playlistId": "PL1", "title": "Mine"}],
+        sync_uploads=False,
+    )
+
+    tracks = _consume(provider.get_library_tracks())
+    playlists = _consume(provider.get_library_playlists())
+
+    assert [t.item_id for t in tracks] == ["cat1"]
+    assert [p.item_id for p in playlists] == ["PL1"]
+    assert asyncio.run(provider.get_playlist_tracks(UPLOADS_PLAYLIST_ID)) == []
+    with pytest.raises(ytmusic_free.MediaNotFoundError):
+        asyncio.run(provider.get_playlist(UPLOADS_PLAYLIST_ID))
+    client.get_library_upload_songs.assert_not_called()
+
+
+def test_option_off_never_retries_a_private_video_with_the_cookie(provider):
+    _authed(provider, sync_uploads=False)
+    calls: list = []
+    provider._yt_dlp_module = _fake_yt_dlp(calls, private_without_cookie=True)
+
+    with pytest.raises(ytmusic_free.UnplayableMediaError):
+        asyncio.run(provider._get_stream_format("up1"))
+    assert calls == [None]
 
 
 def test_untagged_upload_gets_the_unknown_artist_placeholder(provider):

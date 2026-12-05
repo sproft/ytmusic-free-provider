@@ -412,6 +412,7 @@ CONF_AUTH_TYPE = "auth_type"
 CONF_COOKIE = "cookie_header"
 CONF_BRAND_ACCOUNT = "brand_account"
 CONF_AUTH_USER = "auth_user"
+CONF_SYNC_UPLOADS = "sync_uploads"
 CONF_PREFER_AUDIO_QUALITY = "prefer_audio_quality"
 CONF_FILTER_AI_MUSIC = "filter_ai_music"
 CONF_AI_BLOCKLIST = "ai_blocklist"
@@ -1238,6 +1239,20 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             "index is the only thing that tells them apart.",
         ),
         ConfigEntry(
+            key=CONF_SYNC_UPLOADS,
+            type=ConfigEntryType.BOOLEAN,
+            label="Include my uploaded songs",
+            default_value=False,
+            required=False,
+            depends_on=CONF_AUTH_TYPE,
+            depends_on_value=AUTH_TYPE_COOKIE,
+            description="Sync the songs you uploaded to YouTube Music (Library → Uploads), "
+            "list them in an \"Uploaded Songs\" playlist, and play them. Uploads are "
+            "private, so playing one hands your cookie to yt-dlp for that request, via "
+            "a temporary file that is deleted right after. Off by default: catalog "
+            "playback never uses the cookie.",
+        ),
+        ConfigEntry(
             key=CONF_PREFER_AUDIO_QUALITY,
             type=ConfigEntryType.BOOLEAN,
             label="Prefer highest audio quality",
@@ -1357,6 +1372,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
     # one thing yt-dlp cannot stream anonymously, so _get_stream_format hands it
     # to yt-dlp for them (see _ytdlp_cookie_file). Empty when not authenticated.
     _cookie: str = ""
+    # The "Include my uploaded songs" option. Opt-in: off, the provider neither
+    # lists uploads nor ever hands the cookie to yt-dlp.
+    _sync_uploads: bool = False
     # Upload payloads by videoId, refreshed whenever the uploads are listed. Lets
     # get_track and _get_stream_format recognise an upload without a request.
     # The class default is an immutable empty mapping, so it cannot be shared
@@ -1392,6 +1410,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
         # False and pin every instance to the high-quality selector.
         prefer_quality = self.config.get_value(CONF_PREFER_AUDIO_QUALITY)
         self._prefer_quality = True if prefer_quality is None else bool(prefer_quality)
+        self._sync_uploads = bool(self.config.get_value(CONF_SYNC_UPLOADS))
 
         self._load_ai_filter_config()
         if self._ai_filter_enabled and self._ai_blocklist_url:
@@ -1438,7 +1457,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
                             "an empty library rather than an auth error)"
                         )
                     self._authenticated = True
-                    self._cookie = cookie
+                    # Kept only when uploads are enabled: it is needed solely to
+                    # stream them, so with the option off it is not held at all.
+                    self._cookie = cookie if self._sync_uploads else ""
                     self._home_feed_account = (
                         f"{brand_account or ''}:{self._configured_auth_user()}"
                     )
@@ -2456,6 +2477,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
         """Get full playlist details by id."""
         if prov_playlist_id == UPLOADS_PLAYLIST_ID:
+            if not self._uploads_enabled:
+                raise MediaNotFoundError(f"Playlist {prov_playlist_id} not found")
             return self._uploads_playlist()
         try:
             playlist_obj = await asyncio.to_thread(
@@ -3490,7 +3513,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
         # uploads call fails the sync instead of telling Music Assistant to
         # drop every upload; and counted into the guard together with the
         # songs, since an account may hold only one of the two.
-        uploads = await self._fetch_uploads()
+        uploads = await self._fetch_uploads() if self._uploads_enabled else []
         await self._guard_partial_auth_empty("tracks", len(results) + len(uploads))
         for item in results:
             with suppress(InvalidDataError, KeyError, TypeError):
@@ -3500,6 +3523,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
         for item in uploads:
             with suppress(InvalidDataError, KeyError, TypeError):
                 yield self._parse_upload_track(item)
+
+    @property
+    def _uploads_enabled(self) -> bool:
+        """Uploads need both the opt-in and a working cookie session."""
+        return self._sync_uploads and self._authenticated
 
     async def _fetch_uploads(self) -> list[dict]:
         """List the user's uploaded songs and remember them by videoId."""
@@ -3552,7 +3580,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
 
     async def _get_uploads_playlist_tracks(self) -> list[Track]:
         """Tracks of the uploads playlist, newest upload first as YouTube lists them."""
-        if not self._authenticated:
+        if not self._uploads_enabled:
             return []
         tracks: list[Track] = []
         for position, item in enumerate(await self._fetch_uploads(), 1):
@@ -3576,7 +3604,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 yield self._parse_playlist(item)
         # Offered only when there is something in it, so accounts without uploads
         # do not get an empty playlist in their library.
-        if self._uploads_by_video or await self._fetch_uploads():
+        if self._uploads_enabled and (self._uploads_by_video or await self._fetch_uploads()):
             yield self._uploads_playlist()
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast, None]:
@@ -4140,6 +4168,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
             # account, is resolved with the cookie, either because the uploads
             # listing named it or because the anonymous attempt was refused as
             # private (an upload played before the first library sync).
+            # self._cookie is only held while the uploads option is on.
             use_cookie = bool(self._authenticated and self._cookie and video_id in self._uploads_by_video)
             with _ytdlp_cookie_file(self._cookie if use_cookie else "") as cookie_file:
                 if cookie_file:
