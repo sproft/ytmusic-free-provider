@@ -1,0 +1,327 @@
+"""Tests for the user's uploaded songs (YouTube Music Library → Uploads).
+
+Covers the library sync, the synthesised "Uploaded Songs" playlist, upload
+artists and albums, and the cookie-backed stream resolution that only uploads
+use. All offline: the ytmusicapi client and yt-dlp are stubbed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+import types
+from unittest.mock import MagicMock
+
+import pytest
+import yt_dlp
+
+import ytmusic_free
+from ytmusic_free import (
+    UPLOAD_ALBUM_ID_PREFIX,
+    UPLOAD_ARTIST_ID_PREFIX,
+    UPLOADS_PLAYLIST_ID,
+    UPLOADS_PLAYLIST_NAME,
+)
+
+COOKIE = "SAPISID=abc; __Secure-3PAPISID=abc; SID=s1"
+ARTIST_ID = f"{UPLOAD_ARTIST_ID_PREFIX}_detaila_po_artist1"
+ALBUM_ID = f"{UPLOAD_ALBUM_ID_PREFIX}_detailb_po_album1"
+
+
+def _upload(video_id: str, title: str = "Trees Hate You (1985)", artist: str = "Gaming Cinematics 4K") -> dict:
+    """An upload as ytmusicapi.get_library_upload_songs returns it."""
+    return {
+        "entityId": f"t_po_{video_id}",
+        "videoId": video_id,
+        "title": title,
+        "duration": "1:01",
+        "duration_seconds": 61,
+        "artists": [{"name": artist, "id": ARTIST_ID}],
+        "album": None,
+        "likeStatus": "INDIFFERENT",
+        "thumbnails": [],
+    }
+
+
+def _song(video_id: str) -> dict:
+    return {
+        "videoId": video_id,
+        "title": "Catalog Song",
+        "artists": [{"name": "Someone", "id": "UCsomeone"}],
+        "duration_seconds": 200,
+    }
+
+
+def _consume(agen) -> list:
+    async def run():
+        return [item async for item in agen]
+
+    return asyncio.run(run())
+
+
+def _authed(provider, *, songs=(), uploads=(), playlists=()) -> MagicMock:
+    provider._authenticated = True
+    provider._cookie = COOKIE
+    client = MagicMock()
+    client.get_library_songs = MagicMock(return_value=list(songs))
+    client.get_library_upload_songs = MagicMock(return_value=list(uploads))
+    client.get_library_playlists = MagicMock(return_value=list(playlists))
+    client.get_account_info = MagicMock(return_value={"accountName": "Real User"})
+    provider._ytmusic = client
+    return client
+
+
+# --- library sync -----------------------------------------------------------
+
+
+def test_library_tracks_include_uploads(provider):
+    client = _authed(provider, songs=[_song("cat1")], uploads=[_upload("up1")])
+
+    tracks = _consume(provider.get_library_tracks())
+
+    assert [t.item_id for t in tracks] == ["cat1", "up1"]
+    client.get_library_upload_songs.assert_called_once_with(limit=None)
+    upload = tracks[1]
+    assert upload.name == "Trees Hate You (1985)"
+    assert upload.artists[0].item_id == ARTIST_ID
+    mapping = next(iter(upload.provider_mappings))
+    assert mapping.is_unique is True
+    assert mapping.audio_format.content_type == ytmusic_free.ContentType.M4A
+
+
+def test_untagged_upload_gets_the_unknown_artist_placeholder(provider):
+    untagged = _upload("up1", "EndlessRP Intro.mp3")
+    untagged["artists"] = []
+    _authed(provider, uploads=[untagged])
+
+    tracks = _consume(provider.get_library_tracks())
+
+    assert [t.item_id for t in tracks] == ["up1"]
+    assert tracks[0].artists[0].name == "Unknown Artist"
+    assert untagged["artists"] == [], "the cached payload must not be mutated"
+
+
+def test_catalog_tracks_are_not_marked_unique(provider):
+    _authed(provider, songs=[_song("cat1")])
+    track = _consume(provider.get_library_tracks())[0]
+    assert getattr(next(iter(track.provider_mappings)), "is_unique", None) in (None, False)
+
+
+def test_uploads_only_account_does_not_trip_the_empty_library_guard(provider):
+    client = _authed(provider, uploads=[_upload("up1")])
+
+    tracks = _consume(provider.get_library_tracks())
+
+    assert [t.item_id for t in tracks] == ["up1"]
+    client.get_account_info.assert_not_called()
+
+
+def test_failed_uploads_call_fails_the_sync_instead_of_dropping_uploads(provider):
+    client = _authed(provider, songs=[_song("cat1")])
+    client.get_library_upload_songs = MagicMock(side_effect=RuntimeError("HTTP 500"))
+
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        _consume(provider.get_library_tracks())
+
+
+def test_sync_remembers_uploads_by_video_id(provider):
+    _authed(provider, uploads=[_upload("up1"), _upload("up2")])
+    _consume(provider.get_library_tracks())
+    assert set(provider._uploads_by_video) == {"up1", "up2"}
+
+
+# --- uploads playlist -----------------------------------------------------------
+
+
+def test_library_playlists_offer_the_uploads_playlist_when_there_are_uploads(provider):
+    _authed(provider, uploads=[_upload("up1")], playlists=[{"playlistId": "PL1", "title": "Mine"}])
+
+    playlists = _consume(provider.get_library_playlists())
+
+    assert [p.item_id for p in playlists] == ["PL1", UPLOADS_PLAYLIST_ID]
+    assert playlists[-1].name == UPLOADS_PLAYLIST_NAME
+    assert playlists[-1].is_editable is False
+
+
+def test_no_uploads_playlist_without_uploads(provider):
+    _authed(provider, playlists=[{"playlistId": "PL1", "title": "Mine"}])
+    assert [p.item_id for p in _consume(provider.get_library_playlists())] == ["PL1"]
+
+
+def test_uploads_playlist_resolves_and_lists_every_upload_in_order(provider):
+    _authed(provider, uploads=[_upload("up1", "First"), _upload("up2", "Second")])
+
+    playlist = asyncio.run(provider.get_playlist(UPLOADS_PLAYLIST_ID))
+    tracks = asyncio.run(provider.get_playlist_tracks(UPLOADS_PLAYLIST_ID))
+
+    assert playlist.name == UPLOADS_PLAYLIST_NAME
+    assert [(t.item_id, t.position) for t in tracks] == [("up1", 1), ("up2", 2)]
+    assert asyncio.run(provider.get_playlist_tracks(UPLOADS_PLAYLIST_ID, page=1)) == []
+
+
+def test_uploads_playlist_is_empty_when_anonymous(provider):
+    assert asyncio.run(provider.get_playlist_tracks(UPLOADS_PLAYLIST_ID)) == []
+
+
+# --- track, artist and album lookups ------------------------------------------
+
+
+def test_get_track_prefers_the_upload_listing_over_get_song(provider):
+    client = _authed(provider)
+    provider._uploads_by_video = {"up1": _upload("up1")}
+
+    track = asyncio.run(provider.get_track("up1"))
+
+    assert track.name == "Trees Hate You (1985)"
+    assert track.artists[0].name == "Gaming Cinematics 4K"
+    client.get_song.assert_not_called()
+
+
+def test_upload_artist_resolves_its_name_from_the_credit(provider):
+    client = _authed(provider)
+    client.get_library_upload_artist = MagicMock(return_value=[_upload("up1")])
+
+    artist = asyncio.run(provider.get_artist(ARTIST_ID))
+
+    assert artist.name == "Gaming Cinematics 4K"
+    assert artist.item_id == ARTIST_ID
+    client.get_library_upload_artist.assert_called_once_with(ARTIST_ID, 1)
+
+
+def test_upload_artist_top_tracks_are_their_uploads(provider):
+    client = _authed(provider)
+    client.get_library_upload_artist = MagicMock(return_value=[_upload("up1"), _upload("up2")])
+
+    tracks = asyncio.run(provider.get_artist_toptracks(ARTIST_ID))
+
+    assert [t.item_id for t in tracks] == ["up1", "up2"]
+
+
+def test_upload_album_tracks_inherit_the_album_artist(provider):
+    client = _authed(provider)
+    track = _upload("up1")
+    track["artists"] = None
+    client.get_library_upload_album = MagicMock(return_value={
+        "title": "18 Months",
+        "type": "Album",
+        "artist": {"name": "Calvin Harris", "id": ARTIST_ID},
+        "thumbnails": [],
+        "tracks": [track],
+    })
+
+    tracks = asyncio.run(provider.get_album_tracks(ALBUM_ID))
+
+    assert [t.item_id for t in tracks] == ["up1"]
+    assert tracks[0].artists[0].name == "Calvin Harris"
+    client.get_album.assert_not_called()
+
+
+# --- cookie handling for streams -------------------------------------------------
+
+
+def test_cookie_header_becomes_a_netscape_file():
+    text = ytmusic_free._cookie_header_to_netscape(COOKIE)
+    lines = text.splitlines()
+    assert lines[0] == "# Netscape HTTP Cookie File"
+    assert ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc" in lines
+    assert len(lines) == 4
+
+
+def test_cookie_file_is_private_and_removed_afterwards():
+    with ytmusic_free._ytdlp_cookie_file(COOKIE) as path:
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode) == 0o700
+    assert not os.path.exists(path)
+    assert not os.path.exists(os.path.dirname(path))
+
+
+def test_no_cookie_file_without_a_cookie():
+    with ytmusic_free._ytdlp_cookie_file("") as path:
+        assert path is None
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("ERROR: [youtube] abc: Private video. If the owner has granted you access, please sign in.", True),
+        ("ERROR: [youtube] abc: Sign in to confirm you're not a bot", False),
+        ("ERROR: [youtube] abc: Video unavailable", False),
+    ],
+)
+def test_private_video_error_detection(message, expected):
+    assert ytmusic_free._is_private_video_error(Exception(message)) is expected
+
+
+def _fake_yt_dlp(calls: list, *, private_without_cookie: bool):
+    """A yt_dlp stand-in that records each call's cookie file contents."""
+    formats = [{"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 130, "url": "https://x"}]
+    real = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "simulate": True})
+
+    class _FakeYoutubeDL:
+        def __init__(self, opts):
+            self.opts = dict(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=False):
+            cookie_file = self.opts.get("cookiefile")
+            calls.append(open(cookie_file).read() if cookie_file else None)
+            if private_without_cookie and not cookie_file:
+                raise yt_dlp.utils.DownloadError("ERROR: [youtube] up1: Private video. Please sign in.")
+            return {"formats": [dict(f) for f in formats]}
+
+        def build_format_selector(self, spec):
+            return real.build_format_selector(spec)
+
+    module = types.ModuleType("yt_dlp")
+    module.YoutubeDL = _FakeYoutubeDL
+    module.utils = yt_dlp.utils
+    return module
+
+
+def test_catalog_streams_never_get_the_cookie(provider):
+    _authed(provider)
+    calls: list = []
+    provider._yt_dlp_module = _fake_yt_dlp(calls, private_without_cookie=False)
+
+    fmt = asyncio.run(provider._get_stream_format("cat1"))
+
+    assert fmt["format_id"] == "140"
+    assert calls == [None]
+
+
+def test_known_upload_streams_with_the_cookie(provider):
+    _authed(provider)
+    provider._uploads_by_video = {"up1": _upload("up1")}
+    calls: list = []
+    provider._yt_dlp_module = _fake_yt_dlp(calls, private_without_cookie=True)
+
+    asyncio.run(provider._get_stream_format("up1"))
+
+    assert len(calls) == 1
+    assert "SAPISID\tabc" in calls[0]
+
+
+def test_unknown_private_video_is_retried_with_the_cookie(provider):
+    _authed(provider)
+    calls: list = []
+    provider._yt_dlp_module = _fake_yt_dlp(calls, private_without_cookie=True)
+
+    asyncio.run(provider._get_stream_format("up1"))
+
+    assert calls[0] is None
+    assert "SAPISID\tabc" in calls[1]
+
+
+def test_private_video_stays_unplayable_when_anonymous(provider):
+    calls: list = []
+    provider._yt_dlp_module = _fake_yt_dlp(calls, private_without_cookie=True)
+
+    with pytest.raises(ytmusic_free.UnplayableMediaError):
+        asyncio.run(provider._get_stream_format("up1"))
+    assert calls == [None]

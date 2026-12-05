@@ -399,6 +399,7 @@ def _setup_cookie_instance(monkeypatch, instance_id, *, library, account_info, e
 
     client = MagicMock()
     client.get_library_songs = MagicMock(return_value=library)
+    client.get_library_upload_songs = MagicMock(return_value=[])
     client.get_account_info = MagicMock(return_value=account_info)
 
     monkeypatch.setattr(instance, "_install_packages", _noop)
@@ -855,6 +856,7 @@ def _setup_cookie_instance_failing(monkeypatch, instance_id, error):
 
     client = MagicMock()
     client.get_library_songs = MagicMock(side_effect=error)
+    client.get_library_upload_songs = MagicMock(return_value=[])
     monkeypatch.setattr(instance, "_install_packages", _noop)
     monkeypatch.setattr(instance, "_purge_legacy_auth_file", _noop)
     monkeypatch.setattr(instance, "_create_ytmusic_client", lambda auth=None, user=None: client)
@@ -5483,6 +5485,7 @@ def test_first_empty_library_sync_is_verified_then_accepted(provider):
     handler = _attach_capture(provider)
     mock = MagicMock()
     mock.get_library_songs = MagicMock(return_value=[])
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     mock.get_account_info = MagicMock(return_value={"accountName": "Real User"})
     provider._ytmusic = mock
 
@@ -5506,6 +5509,7 @@ def test_empty_library_sync_raises_on_the_very_first_sync_after_a_lapse(provider
     provider._auth_lapse_warned = False
     mock = MagicMock()
     mock.get_library_songs = MagicMock(return_value=[])
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     mock.get_account_info = MagicMock(return_value={})  # logged-out shape
     provider._ytmusic = mock
 
@@ -5519,6 +5523,7 @@ def test_repeated_empty_library_sync_stays_silent_while_the_session_is_alive(pro
     handler = _attach_capture(provider)
     mock = MagicMock()
     mock.get_library_songs = MagicMock(return_value=[])
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     mock.get_account_info = MagicMock(return_value={"accountName": "x"})
     provider._ytmusic = mock
 
@@ -5539,6 +5544,7 @@ def test_populated_then_empty_triggers_probe_and_raises_on_lapse(provider):
     mock = MagicMock()
     # First call returns items, second returns empty (the lapse).
     mock.get_library_songs = MagicMock(side_effect=[[_track_dict("v1")], []])
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     mock.get_account_info = MagicMock(return_value={})  # logged-out shape
     provider._ytmusic = mock
 
@@ -5560,6 +5566,7 @@ def test_populated_then_empty_does_not_raise_when_probe_alive(provider):
     handler = _attach_capture(provider)
     mock = MagicMock()
     mock.get_library_songs = MagicMock(side_effect=[[_track_dict("v1")], []])
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     mock.get_account_info = MagicMock(return_value={"accountName": "Someone"})
     provider._ytmusic = mock
 
@@ -5582,6 +5589,7 @@ def test_populated_then_empty_does_not_raise_on_undetermined_probe(provider):
     handler = _attach_capture(provider)
     mock = MagicMock()
     mock.get_library_songs = MagicMock(side_effect=[[_track_dict("v1")], []])
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     mock.get_account_info = MagicMock(side_effect=RuntimeError("Connection timeout"))
     provider._ytmusic = mock
 
@@ -5619,6 +5627,7 @@ def test_partial_auth_guard_covers_get_library_playlists(provider):
     mock.get_library_playlists = MagicMock(
         side_effect=[[{"id": "PL1", "title": "P"}], []]
     )
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     mock.get_account_info = MagicMock(return_value={})
     provider._ytmusic = mock
 
@@ -5745,6 +5754,7 @@ def test_guard_checks_every_empty_category_regardless_of_history(provider):
     provider._auth_lapse_warned = False
     mock = MagicMock()
     mock.get_library_songs = MagicMock(return_value=[_track_dict("v1")])
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     mock.get_library_playlists = MagicMock(return_value=[])
     mock.get_account_info = MagicMock(return_value={})  # logged-out shape
     provider._ytmusic = mock
@@ -5851,6 +5861,7 @@ def test_a_failed_library_fetch_logs_the_underlying_error_before_raising(provide
     handler = _attach_capture(provider)
     mock = MagicMock()
     mock.get_library_songs = MagicMock(side_effect=RuntimeError("Connection timeout"))
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     provider._ytmusic = mock
 
     with pytest.raises(RuntimeError, match="Connection timeout"):
@@ -6033,6 +6044,7 @@ def test_a_cancelled_library_sync_is_not_logged_as_a_library_failure(provider):
     handler = _attach_capture(provider)
     mock = MagicMock()
     mock.get_library_songs = MagicMock(side_effect=asyncio.CancelledError())
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     provider._ytmusic = mock
 
     with pytest.raises(asyncio.CancelledError):
@@ -6052,6 +6064,7 @@ def test_one_unparseable_library_item_does_not_fail_the_whole_sync(provider):
     provider._auth_lapse_warned = False
     mock = MagicMock()
     mock.get_library_songs = MagicMock(return_value=[_track_dict("v1"), {"title": "no id"}])
+    mock.get_library_upload_songs = MagicMock(return_value=[])
     provider._ytmusic = mock
 
     tracks = _consume(provider.get_library_tracks())

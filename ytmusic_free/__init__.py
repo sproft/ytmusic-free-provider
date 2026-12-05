@@ -32,9 +32,11 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
-from collections.abc import AsyncGenerator
-from contextlib import suppress
+from collections.abc import AsyncGenerator, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -98,6 +100,16 @@ if TYPE_CHECKING:
 YTM_DOMAIN = "https://music.youtube.com"
 VARIOUS_ARTISTS_YTM_ID = "UCUTXlgdcKU5vfzFqHOWIvkA"
 DEFAULT_STREAM_URL_EXPIRATION = 3600  # 1 hour
+
+# Songs the user uploaded to YouTube Music (Library → Uploads). Their artists and
+# albums live under these browse-id prefixes rather than as channels, the same
+# ids the official ytmusic provider recognises.
+UPLOAD_ARTIST_ID_PREFIX = "FEmusic_library_privately_owned_artist"
+UPLOAD_ALBUM_ID_PREFIX = "FEmusic_library_privately_owned_release"
+# A provider-local playlist listing every upload. Not a YouTube id: YouTube has
+# no playlist for uploads, so this one is synthesised from the uploads list.
+UPLOADS_PLAYLIST_ID = "ytmusic_free_uploads"
+UPLOADS_PLAYLIST_NAME = "Uploaded Songs"
 
 # googlevideo answers 403 to any request whose Range header is missing or
 # open-ended ("bytes=0-"), while a bounded "bytes=0-1023" against the very same
@@ -969,6 +981,50 @@ def _ytdlp_honours_preroll(version: str | None) -> bool:
     return parsed >= MIN_YTDLP_VERSION_FOR_PREROLL
 
 
+def _cookie_header_to_netscape(cookie: str) -> str:
+    """Turn a Cookie request header into the Netscape cookie file yt-dlp reads.
+
+    A header carries only name=value pairs, so every cookie is written for
+    .youtube.com, secure, as a session cookie (expiry 0). That is what
+    YouTube's auth cookies are, and it is all yt-dlp needs to sign the request.
+    """
+    lines = ["# Netscape HTTP Cookie File"]
+    for part in cookie.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            lines.append(f".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}")
+    return "\n".join(lines) + "\n"
+
+
+@contextmanager
+def _ytdlp_cookie_file(cookie: str) -> Iterator[str | None]:
+    """Yield a private, short-lived cookie file for one yt-dlp call, or None.
+
+    yt-dlp only takes cookies from a file. The file lives in a fresh directory
+    readable by this user alone and is deleted as soon as the call returns, so
+    the plaintext cookie is on disk only while yt-dlp reads it, never left
+    behind the way the legacy auth file was (see _purge_legacy_auth_file).
+    """
+    if not cookie:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="ytmusic_free_") as tmp:
+        os.chmod(tmp, 0o700)
+        path = os.path.join(tmp, "cookies.txt")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(_cookie_header_to_netscape(cookie))
+        yield path
+
+
+def _is_private_video_error(err: Exception) -> bool:
+    """Whether yt-dlp refused a video only because it needs a signed-in account."""
+    # "Sign in to confirm you're not a bot" is rate limiting, not privacy: a
+    # cookie would not change the answer, so it must not trigger the retry.
+    text = str(err).lower()
+    return "private video" in text or ("sign in" in text and "bot" not in text)
+
+
 def _ytdlp_can_stream(version: str | None) -> bool:
     """Whether this yt-dlp's default clients survive the android_vr shutdown.
 
@@ -1297,6 +1353,15 @@ class YoutubeMusicFreeProvider(MusicProvider):
     # make one dict shared by every instance, so a populated account would make
     # a second, genuinely empty account raise a false partial-auth error.
     _library_seen_nonempty: dict[str, bool]
+    # The validated Cookie header, kept in memory only. Private uploads are the
+    # one thing yt-dlp cannot stream anonymously, so _get_stream_format hands it
+    # to yt-dlp for them (see _ytdlp_cookie_file). Empty when not authenticated.
+    _cookie: str = ""
+    # Upload payloads by videoId, refreshed whenever the uploads are listed. Lets
+    # get_track and _get_stream_format recognise an upload without a request.
+    # The class default is an immutable empty mapping, so it cannot be shared
+    # mutable state; _fetch_uploads always assigns a fresh dict per instance.
+    _uploads_by_video: Mapping[str, dict[str, Any]] = MappingProxyType({})
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the config entries for this provider instance.
@@ -1321,6 +1386,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
         await self._install_packages()
         await self._purge_legacy_auth_file()
         self._library_seen_nonempty = {}
+        self._uploads_by_video = {}
+        self._cookie = ""
         # Explicit None check: a plain `or True` would swallow a configured
         # False and pin every instance to the high-quality selector.
         prefer_quality = self.config.get_value(CONF_PREFER_AUDIO_QUALITY)
@@ -1371,6 +1438,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                             "an empty library rather than an auth error)"
                         )
                     self._authenticated = True
+                    self._cookie = cookie
                     self._home_feed_account = (
                         f"{brand_account or ''}:{self._configured_auth_user()}"
                     )
@@ -2019,6 +2087,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
         trimmed window.
         """
         video_id, start, end = _split_track_id(prov_track_id)
+        # An upload's get_song answer credits the uploading account rather than
+        # the artist tagged in the file, so the uploads listing is the better
+        # source whenever it holds the id.
+        if upload := self._uploads_by_video.get(video_id):
+            with suppress(InvalidDataError, KeyError, TypeError):
+                return self._apply_trim(
+                    self._parse_upload_track(upload), prov_track_id, start, end
+                )
         try:
             track_obj = await asyncio.to_thread(self._ytmusic.get_song, video_id)
             video_details = track_obj.get("videoDetails", {}) if track_obj else {}
@@ -2066,7 +2142,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
     @use_cache(CATALOG_CACHE_TTL, allow_expired_cache=True)
     async def get_album(self, prov_album_id: str) -> Album:
         """Get full album details by id."""
-        album_obj = await asyncio.to_thread(self._ytmusic.get_album, prov_album_id)
+        album_obj = await self._fetch_album_obj(prov_album_id)
         if not album_obj:
             raise MediaNotFoundError(f"Album {prov_album_id} not found")
         return self._parse_album(album_obj, prov_album_id)
@@ -2074,14 +2150,16 @@ class YoutubeMusicFreeProvider(MusicProvider):
     @use_cache(CATALOG_CACHE_TTL, allow_expired_cache=True, cache_checksum=TRACK_CACHE_VERSION)
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """Get album tracks for given album id."""
-        album_obj = await asyncio.to_thread(self._ytmusic.get_album, prov_album_id)
+        album_obj = await self._fetch_album_obj(prov_album_id)
         if not album_obj or not album_obj.get("tracks"):
             return []
         album = self._parse_album(album_obj, prov_album_id)
+        is_upload = prov_album_id.startswith(UPLOAD_ALBUM_ID_PREFIX)
+        parse = self._parse_upload_track if is_upload else self._parse_track
         tracks = []
         for track_number, track_obj in enumerate(album_obj["tracks"], 1):
             with suppress(InvalidDataError, KeyError, TypeError):
-                track = self._parse_track(track_obj, track_number=track_number)
+                track = parse(track_obj, track_number=track_number)
                 # Free here: the album this track came from is already in hand,
                 # year and all, so there is nothing to look up.
                 track.album = self._get_item_mapping(
@@ -2089,6 +2167,34 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 )
                 tracks.append(track)
         return tracks
+
+    async def _fetch_album_obj(self, prov_album_id: str) -> dict | None:
+        """Fetch a catalog album, or an upload album through the uploads endpoint.
+
+        An upload album's tracks come back with ``artists: None`` (the credit
+        sits on the album header), and a track without artists does not parse,
+        so the album's artists are copied onto them.
+        """
+        if not prov_album_id.startswith(UPLOAD_ALBUM_ID_PREFIX):
+            return await asyncio.to_thread(self._ytmusic.get_album, prov_album_id)
+        if not self._authenticated:
+            raise MediaNotFoundError(f"Album {prov_album_id} not found")
+        try:
+            album_obj = await asyncio.to_thread(
+                self._ytmusic.get_library_upload_album, prov_album_id
+            )
+        except Exception as err:
+            raise MediaNotFoundError(f"Album {prov_album_id} not found") from err
+        if not album_obj:
+            return None
+        album_artists = album_obj.get("artists") or (
+            [album_obj["artist"]] if isinstance(album_obj.get("artist"), dict) else []
+        )
+        album_obj["artists"] = album_artists
+        for track_obj in album_obj.get("tracks") or []:
+            if not track_obj.get("artists"):
+                track_obj["artists"] = album_artists or [{"name": "Unknown Artist"}]
+        return album_obj
 
     @staticmethod
     def _looks_like_channel_id(prov_artist_id: str) -> bool:
@@ -2142,6 +2248,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     )
                 },
             )
+        if prov_artist_id.startswith(UPLOAD_ARTIST_ID_PREFIX):
+            return await self._get_upload_artist(prov_artist_id)
         # A non-channel id can only yield a 400 from YTM; treat it as not found
         # rather than handing YTM an argument it will reject (issue #18).
         if not self._looks_like_channel_id(prov_artist_id):
@@ -2156,6 +2264,48 @@ class YoutubeMusicFreeProvider(MusicProvider):
             raise
         except Exception as e:
             raise MediaNotFoundError(f"Artist {prov_artist_id} not found") from e
+
+    async def _get_upload_artist(self, prov_artist_id: str) -> Artist:
+        """Resolve an upload artist, which YouTube keeps as a library browse id.
+
+        There is no artist page to fetch, so the name comes from the credit on
+        that artist's first uploaded song, as in the official provider. Must
+        resolve rather than raise: Music Assistant drops an artist it cannot
+        resolve, and an upload whose only artist is dropped cannot be added to
+        the library ("Track is missing artist(s)").
+        """
+        if not self._authenticated:
+            raise MediaNotFoundError(f"Artist {prov_artist_id} not found")
+        try:
+            songs = await asyncio.to_thread(
+                self._ytmusic.get_library_upload_artist, prov_artist_id, 1
+            )
+        except Exception as err:
+            raise MediaNotFoundError(f"Artist {prov_artist_id} not found") from err
+        name = next(
+            (
+                artist.get("name")
+                for song in songs or []
+                for artist in song.get("artists") or []
+                if artist.get("id") == prov_artist_id and artist.get("name")
+            ),
+            "Unknown Artist",
+        )
+        mapping = ProviderMapping(
+            item_id=prov_artist_id,
+            provider_domain=self.domain,
+            provider_instance=self.instance_id,
+            url=f"{YTM_DOMAIN}/browse/{prov_artist_id}",
+        )
+        # Set after construction, as in _parse_upload_track: is_unique is not a
+        # constructor argument on every Music Assistant version this supports.
+        mapping.is_unique = True
+        return Artist(
+            item_id=prov_artist_id,
+            name=name,
+            provider=self.instance_id,
+            provider_mappings={mapping},
+        )
 
     @use_cache(ARTIST_CACHE_TTL, allow_expired_cache=True)
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
@@ -2176,6 +2326,22 @@ class YoutubeMusicFreeProvider(MusicProvider):
     @use_cache(ARTIST_CACHE_TTL, allow_expired_cache=True, cache_checksum=TRACK_CACHE_VERSION)
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
         """Get a list of most popular tracks for the given artist."""
+        if prov_artist_id.startswith(UPLOAD_ARTIST_ID_PREFIX):
+            # An upload artist's "top tracks" are simply their uploaded songs.
+            if not self._authenticated:
+                return []
+            try:
+                songs = await asyncio.to_thread(
+                    self._ytmusic.get_library_upload_artist, prov_artist_id, 25
+                )
+            except Exception as err:  # noqa: BLE001 - degrade to an empty page
+                self.logger.debug("get_library_upload_artist failed for %s: %s", prov_artist_id, err)
+                return []
+            tracks = []
+            for song in songs or []:
+                with suppress(InvalidDataError, KeyError, TypeError):
+                    tracks.append(self._parse_upload_track(song))
+            return tracks
         artist_obj = await self._fetch_artist_obj(prov_artist_id)
         if not artist_obj:
             return []
@@ -2289,6 +2455,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
     )
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
         """Get full playlist details by id."""
+        if prov_playlist_id == UPLOADS_PLAYLIST_ID:
+            return self._uploads_playlist()
         try:
             playlist_obj = await asyncio.to_thread(
                 self._ytmusic.get_playlist, prov_playlist_id, limit=1
@@ -2447,6 +2615,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
         """
         if page > 0:
             return []
+        if prov_playlist_id == UPLOADS_PLAYLIST_ID:
+            return await self._get_uploads_playlist_tracks()
         # Only ids that nothing else will answer for go to the radio endpoint
         # first. Editorial RDCLAK5uy_ playlists are deliberately excluded: the
         # watch endpoint does answer for them, so routing them here looked
@@ -3315,15 +3485,85 @@ class YoutubeMusicFreeProvider(MusicProvider):
             await self._require_library_auth("tracks")
             return
         results = await self._fetch_library("get_library_songs", limit=9999)
-        await self._guard_partial_auth_empty("tracks", len(results))
+        # Uploads are a separate YouTube Music list that get_library_songs never
+        # includes. Fetched through _fetch_library like the songs, so a failed
+        # uploads call fails the sync instead of telling Music Assistant to
+        # drop every upload; and counted into the guard together with the
+        # songs, since an account may hold only one of the two.
+        uploads = await self._fetch_uploads()
+        await self._guard_partial_auth_empty("tracks", len(results) + len(uploads))
         for item in results:
             with suppress(InvalidDataError, KeyError, TypeError):
                 track = self._parse_track(item)
                 if track:
                     yield track
+        for item in uploads:
+            with suppress(InvalidDataError, KeyError, TypeError):
+                yield self._parse_upload_track(item)
+
+    async def _fetch_uploads(self) -> list[dict]:
+        """List the user's uploaded songs and remember them by videoId."""
+        uploads = await self._fetch_library("get_library_upload_songs", limit=None)
+        self._uploads_by_video = {
+            str(item["videoId"]): item for item in uploads if item.get("videoId")
+        }
+        return uploads
+
+    def _parse_upload_track(self, track_obj: dict, track_number: int = 0) -> Track:
+        """Parse an uploaded song.
+
+        Same shape as a library song, plus an ``entityId`` that only uploads
+        carry. The differences from a catalog track: the stream is the M4A
+        YouTube made from the uploaded file, and the item exists on this account
+        only, which the mapping says with ``is_unique`` so Music Assistant never
+        merges it with a catalog track of the same name (as the official
+        provider does).
+
+        A file uploaded without an artist tag is listed with ``artists: []``.
+        For a catalog song that would be malformed data, but here it is just an
+        untagged file, so it gets the "Unknown Artist" placeholder rather than
+        being dropped from the library and the uploads playlist.
+        """
+        if not track_obj.get("artists"):
+            track_obj = {**track_obj, "artists": [{"name": "Unknown Artist"}]}
+        track = self._parse_track(track_obj, track_number=track_number)
+        for mapping in track.provider_mappings:
+            mapping.audio_format = AudioFormat(content_type=ContentType.M4A)
+            mapping.is_unique = True
+        return track
+
+    def _uploads_playlist(self) -> Playlist:
+        """The provider-local playlist that lists every upload."""
+        return Playlist(
+            item_id=UPLOADS_PLAYLIST_ID,
+            provider=self.instance_id,
+            name=UPLOADS_PLAYLIST_NAME,
+            owner=self.name,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=UPLOADS_PLAYLIST_ID,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    url=f"{YTM_DOMAIN}/library/uploaded_songs",
+                )
+            },
+            is_editable=False,
+        )
+
+    async def _get_uploads_playlist_tracks(self) -> list[Track]:
+        """Tracks of the uploads playlist, newest upload first as YouTube lists them."""
+        if not self._authenticated:
+            return []
+        tracks: list[Track] = []
+        for position, item in enumerate(await self._fetch_uploads(), 1):
+            with suppress(InvalidDataError, KeyError, TypeError):
+                track = self._parse_upload_track(item)
+                track.position = position
+                tracks.append(track)
+        return tracks
 
     async def get_library_playlists(self) -> AsyncGenerator[Playlist, None]:
-        """Get playlists from the user's library."""
+        """Get playlists from the user's library, plus the uploads playlist."""
 
         if not self._authenticated:
             await self._require_library_auth("playlists")
@@ -3334,6 +3574,10 @@ class YoutubeMusicFreeProvider(MusicProvider):
             with suppress(InvalidDataError, KeyError, TypeError):
                 item.setdefault("id", item.get("playlistId"))
                 yield self._parse_playlist(item)
+        # Offered only when there is something in it, so accounts without uploads
+        # do not get an empty playlist in their library.
+        if self._uploads_by_video or await self._fetch_uploads():
+            yield self._uploads_playlist()
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast, None]:
         """Get the shows the user subscribes to.
@@ -3891,12 +4135,33 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     },
                 },
             }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            # Catalog audio stays anonymous: no account is put at risk for what
+            # resolves without one. Only an upload, which is private to the
+            # account, is resolved with the cookie, either because the uploads
+            # listing named it or because the anonymous attempt was refused as
+            # private (an upload played before the first library sync).
+            use_cookie = bool(self._authenticated and self._cookie and video_id in self._uploads_by_video)
+            with _ytdlp_cookie_file(self._cookie if use_cookie else "") as cookie_file:
+                if cookie_file:
+                    ydl_opts["cookiefile"] = cookie_file
                 try:
-                    info = ydl.extract_info(url, download=False)
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=False)
                 except yt_dlp.utils.DownloadError as err:
-                    raise UnplayableMediaError(str(err)) from err
+                    if use_cookie or not (self._authenticated and self._cookie and _is_private_video_error(err)):
+                        raise UnplayableMediaError(str(err)) from err
+                    info = None
+            if info is None:
+                with _ytdlp_cookie_file(self._cookie) as cookie_file:
+                    ydl_opts["cookiefile"] = cookie_file
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info = ydl.extract_info(url, download=False)
+                    except yt_dlp.utils.DownloadError as err:
+                        raise UnplayableMediaError(str(err)) from err
+            ydl_opts.pop("cookiefile", None)
 
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 if not info or "formats" not in info:
                     raise UnplayableMediaError(f"No formats found for {video_id}")
 
