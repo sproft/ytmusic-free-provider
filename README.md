@@ -341,6 +341,11 @@ playlist links.)
 - yt-dlp may need updating: run `pip install -U yt-dlp` inside the MA container.
 - Some tracks are region-locked or removed and cannot be streamed.
 
+**YouTube asks to confirm you are not a bot**
+- With **Browser cookie**, you can enable **Use browser cookie when anonymous playback is blocked**. It is off by default and only retries this specific bot check with a cookie verified at startup. A successful retry allows cookie playback for one hour; other failures do not activate it. Cookie failures return to anonymous playback.
+- This is only supported for a personal account with account index 0. Brand accounts and other account indices still play anonymously because yt-dlp cannot select those identities from these settings.
+- Using an authenticated account for unofficial playback can expose it to restrictions or suspension by YouTube. Enable the fallback only if you accept that account risk; it does not guarantee protection. Cookies stay in memory and are sent only to YouTube over HTTPS, not as a global media-CDN header.
+
 **Tracks skipped with `ytmusic is not available`**
 - Some third-party tools (for example [Beatify](https://github.com/mholzi/beatify)) hand the server links in the form `ytmusic://track/<id>`. The server routes a media link by its scheme prefix, and `ytmusic://` belongs to the official premium YouTube Music provider. When that provider is not installed, the queue drops the item and logs `Skipping ytmusic://track/<id>: ytmusic is not available`.
 - Rewrite the prefix to this provider's scheme, `ytmusic_free://track/<id>`, and the link resolves here. A track id is the raw YouTube video id and is identical on both providers, so the swap points at the same song. This is safe for `track/` links only. Album, artist, and playlist ids live in separate namespaces and will not map across.
