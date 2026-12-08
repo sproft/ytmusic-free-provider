@@ -221,7 +221,7 @@ See **[WATCHER_ADDON.md](WATCHER_ADDON.md)** for the manual procedure, troublesh
 Authentication is **not required** for search, browse, and playback. However, adding a browser cookie unlocks:
 
 - Library sync (liked songs, saved albums, playlists, subscribed artists)
-- Your own uploads (YouTube Music **Library → Uploads**): synced as tracks, collected in an **Uploaded Songs** playlist, and playable. Opt-in: turn on **Include my uploaded songs** in the provider settings
+- Your own uploads (YouTube Music **Library → Uploads**): synced as tracks, collected in an **Uploaded Songs** playlist, and playable. Opt-in: turn on **Include my uploaded songs** in the provider settings. Playing an upload hands the cookie to yt-dlp in memory (catalog playback stays anonymous), and works only for a personal account at account index 0, not a brand account
 - Personalized recommendations (home feed)
 - Library editing (add/remove items)
 
@@ -243,7 +243,7 @@ Authentication is **not required** for search, browse, and playback. However, ad
 
 The cookie must contain `__Secure-3PAPISID`, `SID`, `HSID`, and `SSID`. Cookies are valid for approximately 2 years unless you log out.
 
-Your cookie is stored by the server itself, in the encrypted provider config it keeps for every provider, so it survives restarts and provider updates. You never need to re-enter it after an upgrade. The provider keeps the auth headers in memory for as long as the instance runs and keeps no copy of its own; earlier releases also dropped a plaintext copy at `/data/ytmusic_browser_auth.json`, which is now removed automatically. The one exception is playing one of your uploads, and only with **Include my uploaded songs** turned on (it is off by default, and while it is off the provider does not even keep the cookie for streaming): uploads are private, so yt-dlp needs the cookie, and yt-dlp only reads cookies from a file. For that single call the provider writes it to a temporary file readable only by the server's user and deletes it as soon as yt-dlp returns. Everything else, including all catalog playback, stays anonymous.
+Your cookie is stored by the server itself, in the encrypted provider config it keeps for every provider, so it survives restarts and provider updates. You never need to re-enter it after an upgrade. The provider keeps the auth headers in memory for as long as the instance runs and writes no copy of its own; earlier releases also dropped a plaintext copy at `/data/ytmusic_browser_auth.json`, which is now removed automatically.
 
 ---
 

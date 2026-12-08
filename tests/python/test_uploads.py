@@ -8,8 +8,7 @@ use. All offline: the ytmusicapi client and yt-dlp are stubbed.
 from __future__ import annotations
 
 import asyncio
-import os
-import stat
+import http.cookiejar
 import types
 from unittest.mock import MagicMock
 
@@ -127,7 +126,8 @@ def test_option_off_never_retries_a_private_video_with_the_cookie(provider):
 
     with pytest.raises(ytmusic_free.UnplayableMediaError):
         asyncio.run(provider._get_stream_format("up1"))
-    assert calls == [None]
+    assert len(calls) == 1
+    assert calls[0]["cookies"] == {}
 
 
 def test_untagged_upload_gets_the_unknown_artist_placeholder(provider):
@@ -260,32 +260,12 @@ def test_upload_album_tracks_inherit_the_album_artist(provider):
 # --- cookie handling for streams -------------------------------------------------
 
 
-def test_cookie_header_becomes_a_netscape_file():
-    text = ytmusic_free._cookie_header_to_netscape(COOKIE)
-    lines = text.splitlines()
-    assert lines[0] == "# Netscape HTTP Cookie File"
-    assert ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc" in lines
-    assert len(lines) == 4
-
-
-def test_cookie_file_is_private_and_removed_afterwards():
-    with ytmusic_free._ytdlp_cookie_file(COOKIE) as path:
-        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-        assert stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode) == 0o700
-    assert not os.path.exists(path)
-    assert not os.path.exists(os.path.dirname(path))
-
-
-def test_no_cookie_file_without_a_cookie():
-    with ytmusic_free._ytdlp_cookie_file("") as path:
-        assert path is None
-
-
 @pytest.mark.parametrize(
     ("message", "expected"),
     [
         ("ERROR: [youtube] abc: Private video. If the owner has granted you access, please sign in.", True),
         ("ERROR: [youtube] abc: Sign in to confirm you're not a bot", False),
+        ("ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate for some users.", False),
         ("ERROR: [youtube] abc: Video unavailable", False),
     ],
 )
@@ -293,14 +273,18 @@ def test_private_video_error_detection(message, expected):
     assert ytmusic_free._is_private_video_error(Exception(message)) is expected
 
 
-def _fake_yt_dlp(calls: list, *, private_without_cookie: bool):
-    """A yt_dlp stand-in that records each call's cookie file contents."""
-    formats = [{"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 130, "url": "https://x"}]
+def _fake_yt_dlp(calls: list, *, private_without_cookie: bool, error: str = "Private video. Please sign in."):
+    """A yt_dlp stand-in that records each call's cookies and extractor args."""
+    formats = [
+        {"format_id": "141", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 256, "url": "https://p"},
+        {"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 130, "url": "https://x"},
+    ]
     real = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "simulate": True})
 
     class _FakeYoutubeDL:
         def __init__(self, opts):
-            self.opts = dict(opts)
+            self.opts = opts
+            self.cookiejar = http.cookiejar.CookieJar()
 
         def __enter__(self):
             return self
@@ -309,10 +293,10 @@ def _fake_yt_dlp(calls: list, *, private_without_cookie: bool):
             return False
 
         def extract_info(self, url, download=False):
-            cookie_file = self.opts.get("cookiefile")
-            calls.append(open(cookie_file).read() if cookie_file else None)
-            if private_without_cookie and not cookie_file:
-                raise yt_dlp.utils.DownloadError("ERROR: [youtube] up1: Private video. Please sign in.")
+            cookies = {c.name: c for c in self.cookiejar}
+            calls.append({"cookies": cookies, "youtube": self.opts["extractor_args"]["youtube"]})
+            if private_without_cookie and not cookies:
+                raise yt_dlp.utils.DownloadError(f"ERROR: [youtube] up1: {error}")
             return {"formats": [dict(f) for f in formats]}
 
         def build_format_selector(self, spec):
@@ -329,13 +313,16 @@ def test_catalog_streams_never_get_the_cookie(provider):
     calls: list = []
     provider._yt_dlp_module = _fake_yt_dlp(calls, private_without_cookie=False)
 
-    fmt = asyncio.run(provider._get_stream_format("cat1"))
+    asyncio.run(provider._get_stream_format("cat1"))
 
-    assert fmt["format_id"] == "140"
-    assert calls == [None]
+    # Anonymous: no cookies and yt-dlp's own client choice.
+    assert len(calls) == 1
+    assert calls[0]["cookies"] == {}
+    assert "player_client" not in calls[0]["youtube"]
+    assert "hls" not in calls[0]["youtube"]["skip"]
 
 
-def test_known_upload_streams_with_the_cookie(provider):
+def test_known_upload_streams_with_the_cookie_in_memory(provider):
     _authed(provider)
     provider._uploads_by_video = {"up1": _upload("up1")}
     calls: list = []
@@ -344,7 +331,24 @@ def test_known_upload_streams_with_the_cookie(provider):
     asyncio.run(provider._get_stream_format("up1"))
 
     assert len(calls) == 1
-    assert "SAPISID\tabc" in calls[0]
+    cookie = calls[0]["cookies"]["SAPISID"]
+    assert cookie.value == "abc"
+    assert cookie.domain == ".youtube.com"
+    assert cookie.secure is True
+
+
+def test_cookie_path_uses_the_signed_in_client_settings(provider):
+    _authed(provider)
+    provider._uploads_by_video = {"up1": _upload("up1")}
+    calls: list = []
+    provider._yt_dlp_module = _fake_yt_dlp(calls, private_without_cookie=True)
+
+    fmt = asyncio.run(provider._get_stream_format("up1"))
+
+    youtube = calls[0]["youtube"]
+    assert youtube["player_client"] == ["default", "-web_embedded"]
+    assert "hls" in youtube["skip"]
+    assert fmt["format_id"] == "140"  # itag 141 (Premium AAC) is never picked
 
 
 def test_unknown_private_video_is_retried_with_the_cookie(provider):
@@ -352,10 +356,26 @@ def test_unknown_private_video_is_retried_with_the_cookie(provider):
     calls: list = []
     provider._yt_dlp_module = _fake_yt_dlp(calls, private_without_cookie=True)
 
-    asyncio.run(provider._get_stream_format("up1"))
+    fmt = asyncio.run(provider._get_stream_format("up1"))
 
-    assert calls[0] is None
-    assert "SAPISID\tabc" in calls[1]
+    assert calls[0]["cookies"] == {}
+    assert "player_client" not in calls[0]["youtube"]
+    assert "SAPISID" in calls[1]["cookies"]
+    assert calls[1]["youtube"]["player_client"] == ["default", "-web_embedded"]
+    assert fmt["format_id"] == "140"
+
+
+def test_age_gated_catalog_track_is_not_retried_with_the_cookie(provider):
+    _authed(provider)
+    calls: list = []
+    provider._yt_dlp_module = _fake_yt_dlp(
+        calls, private_without_cookie=True, error="Sign in to confirm your age."
+    )
+
+    with pytest.raises(ytmusic_free.UnplayableMediaError):
+        asyncio.run(provider._get_stream_format("cat1"))
+    assert len(calls) == 1
+    assert calls[0]["cookies"] == {}
 
 
 def test_private_video_stays_unplayable_when_anonymous(provider):
@@ -364,4 +384,68 @@ def test_private_video_stays_unplayable_when_anonymous(provider):
 
     with pytest.raises(ytmusic_free.UnplayableMediaError):
         asyncio.run(provider._get_stream_format("up1"))
-    assert calls == [None]
+    assert len(calls) == 1
+
+
+def test_pasted_cookie_prefix_is_stripped():
+    cookies = ytmusic_free.playback_cookies.parse_cookie_header("Cookie: " + COOKIE)
+    assert "__Secure-3PAPISID" in cookies
+    assert not any(name.lower().startswith("cookie") for name in cookies)
+
+
+# --- account restriction ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("brand_account", "auth_user", "expected"),
+    [(None, 0, True), ("", "0", True), ("123456789012345678901", 0, False), (None, 1, False)],
+)
+def test_uploads_play_only_for_a_personal_account_at_index_zero(provider, brand_account, auth_user, expected):
+    provider.config = MagicMock()
+    provider.config.get_value = MagicMock(
+        side_effect=lambda key: auth_user if key == ytmusic_free.CONF_AUTH_USER else None
+    )
+    assert provider._uploads_playable_account(brand_account) is expected
+
+
+# --- library add / remove ---------------------------------------------------------
+
+
+def _item(media_type, item_id, instance_id):
+    mapping = types.SimpleNamespace(provider_instance=instance_id, item_id=item_id)
+    return types.SimpleNamespace(media_type=media_type, provider_mappings=[mapping])
+
+
+@pytest.mark.parametrize(
+    ("media_type", "item_id"),
+    [
+        (ytmusic_free.MediaType.PLAYLIST, UPLOADS_PLAYLIST_ID),
+        (ytmusic_free.MediaType.ARTIST, ARTIST_ID),
+        (ytmusic_free.MediaType.ALBUM, ALBUM_ID),
+        (ytmusic_free.MediaType.TRACK, "up1"),
+    ],
+)
+def test_upload_items_never_reach_youtube_on_library_edits(provider, media_type, item_id):
+    client = _authed(provider)
+    provider._uploads_by_video = {"up1": _upload("up1")}
+
+    assert asyncio.run(provider.library_add(_item(media_type, item_id, provider.instance_id))) is True
+    assert asyncio.run(provider.library_remove(item_id, media_type)) is False
+
+    client.rate_playlist.assert_not_called()
+    client.subscribe_artists.assert_not_called()
+    client.unsubscribe_artists.assert_not_called()
+    client.rate_song.assert_not_called()
+
+
+def test_catalog_track_library_remove_still_unlikes(provider):
+    client = _authed(provider)
+    provider._uploads_by_video = {"up1": _upload("up1")}
+
+    assert asyncio.run(provider.library_remove("cat1", ytmusic_free.MediaType.TRACK)) is True
+    client.rate_song.assert_called_once_with("cat1", "INDIFFERENT")
+
+
+def test_upload_album_mapping_is_unique(provider):
+    album = provider._parse_album({"title": "18 Months", "artists": []}, ALBUM_ID)
+    assert all(m.is_unique for m in album.provider_mappings)

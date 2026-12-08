@@ -27,15 +27,15 @@ from __future__ import annotations
 __version__ = "1.2.4"
 
 import asyncio
+import copy
 import importlib
 import json
 import logging
 import os
 import re
-import tempfile
 import time
-from collections.abc import AsyncGenerator, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import suppress
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -88,6 +88,12 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.util import infer_album_type, install_package, parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider
+
+from .playback_cookies import (
+    apply_signed_in_options,
+    drop_premium_formats,
+    load_playback_cookies,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -982,48 +988,15 @@ def _ytdlp_honours_preroll(version: str | None) -> bool:
     return parsed >= MIN_YTDLP_VERSION_FOR_PREROLL
 
 
-def _cookie_header_to_netscape(cookie: str) -> str:
-    """Turn a Cookie request header into the Netscape cookie file yt-dlp reads.
-
-    A header carries only name=value pairs, so every cookie is written for
-    .youtube.com, secure, as a session cookie (expiry 0). That is what
-    YouTube's auth cookies are, and it is all yt-dlp needs to sign the request.
-    """
-    lines = ["# Netscape HTTP Cookie File"]
-    for part in cookie.split(";"):
-        name, sep, value = part.strip().partition("=")
-        if sep and name:
-            lines.append(f".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}")
-    return "\n".join(lines) + "\n"
-
-
-@contextmanager
-def _ytdlp_cookie_file(cookie: str) -> Iterator[str | None]:
-    """Yield a private, short-lived cookie file for one yt-dlp call, or None.
-
-    yt-dlp only takes cookies from a file. The file lives in a fresh directory
-    readable by this user alone and is deleted as soon as the call returns, so
-    the plaintext cookie is on disk only while yt-dlp reads it, never left
-    behind the way the legacy auth file was (see _purge_legacy_auth_file).
-    """
-    if not cookie:
-        yield None
-        return
-    with tempfile.TemporaryDirectory(prefix="ytmusic_free_") as tmp:
-        os.chmod(tmp, 0o700)
-        path = os.path.join(tmp, "cookies.txt")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(_cookie_header_to_netscape(cookie))
-        yield path
-
-
 def _is_private_video_error(err: Exception) -> bool:
-    """Whether yt-dlp refused a video only because it needs a signed-in account."""
-    # "Sign in to confirm you're not a bot" is rate limiting, not privacy: a
-    # cookie would not change the answer, so it must not trigger the retry.
-    text = str(err).lower()
-    return "private video" in text or ("sign in" in text and "bot" not in text)
+    """Whether yt-dlp refused a video because it is private (as an upload is).
+
+    Only "Private video" counts. Other sign-in prompts are not about privacy:
+    "Sign in to confirm you're not a bot" is rate limiting, and "Sign in to
+    confirm your age" is the age gate on a catalog track, which must stay
+    anonymous like all catalog playback.
+    """
+    return "private video" in str(err).lower()
 
 
 def _ytdlp_can_stream(version: str | None) -> bool:
@@ -1248,9 +1221,11 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             depends_on_value=AUTH_TYPE_COOKIE,
             description="Sync the songs you uploaded to YouTube Music (Library → Uploads), "
             "list them in an \"Uploaded Songs\" playlist, and play them. Uploads are "
-            "private, so playing one hands your cookie to yt-dlp for that request, via "
-            "a temporary file that is deleted right after. Off by default: catalog "
-            "playback never uses the cookie.",
+            "private, so playing one hands your cookie to yt-dlp for that request; it "
+            "stays in memory and is never written to disk. Works only for a personal "
+            "account at account index 0: yt-dlp cannot select a brand account or "
+            "another signed-in account, so with either of those set, uploads are not "
+            "listed. Off by default: catalog playback never uses the cookie.",
         ),
         ConfigEntry(
             key=CONF_PREFER_AUDIO_QUALITY,
@@ -1370,7 +1345,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
     _library_seen_nonempty: dict[str, bool]
     # The validated Cookie header, kept in memory only. Private uploads are the
     # one thing yt-dlp cannot stream anonymously, so _get_stream_format hands it
-    # to yt-dlp for them (see _ytdlp_cookie_file). Empty when not authenticated.
+    # to yt-dlp for them (see load_playback_cookies). Empty when not
+    # authenticated, or when uploads are off or unplayable for this account.
     _cookie: str = ""
     # The "Include my uploaded songs" option. Opt-in: off, the provider neither
     # lists uploads nor ever hands the cookie to yt-dlp.
@@ -1460,6 +1436,17 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     # Kept only when uploads are enabled: it is needed solely to
                     # stream them, so with the option off it is not held at all.
                     self._cookie = cookie if self._sync_uploads else ""
+                    if self._cookie and not self._uploads_playable_account(brand_account):
+                        # yt-dlp takes the identity from the watch page, so neither
+                        # a brand account nor a non-zero account index reaches it:
+                        # those uploads would list and then fail as private.
+                        self._cookie = ""
+                        self._sync_uploads = False
+                        self.logger.warning(
+                            "Include my uploaded songs is on, but uploads play only "
+                            "for a personal account at account index 0; a brand "
+                            "account or another index is set, so uploads are off"
+                        )
                     self._home_feed_account = (
                         f"{brand_account or ''}:{self._configured_auth_user()}"
                     )
@@ -1663,6 +1650,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
         # Last resort, but always distinct: MA builds instance ids as
         # "<domain>--<uuid>", so the trailing fragment is unique per instance.
         return self.instance_id.rsplit("--", 1)[-1][:8]
+
+    def _uploads_playable_account(self, brand_account: str | None) -> bool:
+        """Whether yt-dlp would stream this account's uploads with the cookie.
+
+        yt-dlp has no brand-account or account-index setting; with the cookie it
+        plays as the personal account at index 0.
+        """
+        return not brand_account and self._configured_auth_user() == 0
 
     def _configured_auth_user(self) -> int:
         """Return the configured X-Goog-AuthUser index, defaulting to 0."""
@@ -3524,6 +3519,19 @@ class YoutubeMusicFreeProvider(MusicProvider):
             with suppress(InvalidDataError, KeyError, TypeError):
                 yield self._parse_upload_track(item)
 
+    def _is_upload_item(self, prov_item_id: str, media_type: MediaType) -> bool:
+        """Whether a library id names an upload rather than a catalog item."""
+        if media_type == MediaType.PLAYLIST:
+            return prov_item_id == UPLOADS_PLAYLIST_ID
+        if media_type == MediaType.ARTIST:
+            return prov_item_id.startswith(UPLOAD_ARTIST_ID_PREFIX)
+        if media_type == MediaType.ALBUM:
+            return prov_item_id.startswith(UPLOAD_ALBUM_ID_PREFIX)
+        if media_type == MediaType.TRACK:
+            video_id, _, _ = _split_track_id(prov_item_id)
+            return video_id in self._uploads_by_video
+        return False
+
     @property
     def _uploads_enabled(self) -> bool:
         """Uploads need both the opt-in and a working cookie session."""
@@ -3643,6 +3651,10 @@ class YoutubeMusicFreeProvider(MusicProvider):
         if not prov_mapping:
             return False
         item_id = prov_mapping.item_id
+        if self._is_upload_item(item_id, item.media_type):
+            # Uploads are in the library by being uploaded; YouTube has no like
+            # or subscription for these ids, so there is nothing to send.
+            return True
         try:
             if item.media_type == MediaType.ARTIST:
                 await asyncio.to_thread(self._ytmusic.subscribe_artists, [item_id])
@@ -3672,6 +3684,18 @@ class YoutubeMusicFreeProvider(MusicProvider):
     async def library_remove(self, prov_item_id: str, media_type: MediaType) -> bool:
         """Remove an item from the user's library."""
         if not self._authenticated:
+            return False
+        if self._is_upload_item(prov_item_id, media_type):
+            # An upload leaves the library only when it is deleted on YouTube
+            # Music. Un-rating it would not remove it, and the next sync would
+            # bring it back, so nothing is sent; deleting the file is left to
+            # the user rather than done from a library click.
+            self.logger.info(
+                "%s is one of your uploads; it stays in the YouTube Music library "
+                "until you delete it there (Library → Uploads), and returns on the "
+                "next sync until then",
+                prov_item_id,
+            )
             return False
         try:
             if media_type == MediaType.ARTIST:
@@ -4113,7 +4137,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
         return self._drop_ai_items(tracks, source)
 
     async def _get_stream_format(self, item_id: str) -> dict[str, Any]:
-        """Extract the best audio stream URL via yt-dlp (no cookies required)."""
+        """Extract the best audio stream URL via yt-dlp.
+
+        Catalog audio is always resolved anonymously. Only an upload, private to
+        the account, is resolved with the cookie (held in memory, never on disk).
+        """
 
         prefer_quality = self._prefer_quality
         # Defensive: strip any trim suffix so yt-dlp always sees a bare video id.
@@ -4169,26 +4197,38 @@ class YoutubeMusicFreeProvider(MusicProvider):
             # listing named it or because the anonymous attempt was refused as
             # private (an upload played before the first library sync).
             # self._cookie is only held while the uploads option is on.
-            use_cookie = bool(self._authenticated and self._cookie and video_id in self._uploads_by_video)
-            with _ytdlp_cookie_file(self._cookie if use_cookie else "") as cookie_file:
-                if cookie_file:
-                    ydl_opts["cookiefile"] = cookie_file
+            cookie = self._cookie if self._authenticated else ""
+            use_cookie = bool(cookie and video_id in self._uploads_by_video)
+
+            def _run(with_cookie: bool) -> dict[str, Any] | None:
+                opts = copy.deepcopy(ydl_opts)
+                if with_cookie:
+                    apply_signed_in_options(opts)
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    if with_cookie:
+                        try:
+                            load_playback_cookies(ydl, cookie)
+                        except ValueError as err:
+                            raise UnplayableMediaError(str(err)) from None
+                    return ydl.extract_info(url, download=False)
+
+            retry_with_cookie = False
+            try:
+                info = _run(use_cookie)
+            except yt_dlp.utils.DownloadError as err:
+                if use_cookie or not (cookie and _is_private_video_error(err)):
+                    raise UnplayableMediaError(str(err)) from err
+                retry_with_cookie = True
+            if retry_with_cookie:
+                use_cookie = True
                 try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url, download=False)
+                    info = _run(True)
                 except yt_dlp.utils.DownloadError as err:
-                    if use_cookie or not (self._authenticated and self._cookie and _is_private_video_error(err)):
-                        raise UnplayableMediaError(str(err)) from err
-                    info = None
-            if info is None:
-                with _ytdlp_cookie_file(self._cookie) as cookie_file:
-                    ydl_opts["cookiefile"] = cookie_file
-                    try:
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            info = ydl.extract_info(url, download=False)
-                    except yt_dlp.utils.DownloadError as err:
-                        raise UnplayableMediaError(str(err)) from err
-            ydl_opts.pop("cookiefile", None)
+                    raise UnplayableMediaError(str(err)) from err
+            if use_cookie and info and "formats" in info:
+                info["formats"] = drop_premium_formats(info["formats"])
+                if not info["formats"]:
+                    raise UnplayableMediaError("No non-Premium audio formats found")
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 if not info or "formats" not in info:
@@ -4397,6 +4437,12 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 )
             },
         )
+        if str(album_id).startswith(UPLOAD_ALBUM_ID_PREFIX):
+            # Set after construction, as in _parse_upload_track: is_unique is not
+            # a constructor argument on every Music Assistant version this
+            # supports. An upload album exists on this account only.
+            for mapping in album.provider_mappings:
+                mapping.is_unique = True
         if album_obj.get("year") and str(album_obj["year"]).isdigit():
             album.year = int(album_obj["year"])
         if "thumbnails" in album_obj:
