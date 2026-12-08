@@ -59,5 +59,12 @@ def apply_signed_in_options(ydl_opts: dict[str, Any]) -> None:
 
 
 def drop_premium_formats(formats: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The formats a signed-in extraction may pick: everything but Premium AAC."""
-    return [fmt for fmt in formats if str(fmt.get("format_id")) != PREMIUM_AAC_FORMAT_ID]
+    """The formats a signed-in extraction may pick: everything but Premium AAC.
+
+    Compares the base itag: yt-dlp suffixes some format ids (``251-drc``), so
+    a variant of 141 is dropped too.
+    """
+    return [
+        fmt for fmt in formats
+        if str(fmt.get("format_id", "")).split("-")[0] != PREMIUM_AAC_FORMAT_ID
+    ]

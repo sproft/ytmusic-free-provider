@@ -3519,6 +3519,20 @@ class YoutubeMusicFreeProvider(MusicProvider):
             with suppress(InvalidDataError, KeyError, TypeError):
                 yield self._parse_upload_track(item)
 
+    async def _ensure_uploads_known(self, media_type: MediaType) -> None:
+        """Load the uploads list once if a track edit arrives before any sync.
+
+        An upload track is recognised only through ``_uploads_by_video``, which
+        is empty between a restart and the next library sync; without this, an
+        edit in that window would reach YouTube as a rate_song call.
+        """
+        if media_type != MediaType.TRACK or self._uploads_by_video or not self._uploads_enabled:
+            return
+        try:
+            await self._fetch_uploads()
+        except Exception as err:  # noqa: BLE001 - fall back to treating it as catalog
+            self.logger.debug("Could not load uploads before a library edit: %s", err)
+
     def _is_upload_item(self, prov_item_id: str, media_type: MediaType) -> bool:
         """Whether a library id names an upload rather than a catalog item."""
         if media_type == MediaType.PLAYLIST:
@@ -3651,6 +3665,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
         if not prov_mapping:
             return False
         item_id = prov_mapping.item_id
+        await self._ensure_uploads_known(item.media_type)
         if self._is_upload_item(item_id, item.media_type):
             # Uploads are in the library by being uploaded; YouTube has no like
             # or subscription for these ids, so there is nothing to send.
@@ -3685,6 +3700,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
         """Remove an item from the user's library."""
         if not self._authenticated:
             return False
+        await self._ensure_uploads_known(media_type)
         if self._is_upload_item(prov_item_id, media_type):
             # An upload leaves the library only when it is deleted on YouTube
             # Music. Un-rating it would not remove it, and the next sync would

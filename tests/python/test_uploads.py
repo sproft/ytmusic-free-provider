@@ -449,3 +449,20 @@ def test_catalog_track_library_remove_still_unlikes(provider):
 def test_upload_album_mapping_is_unique(provider):
     album = provider._parse_album({"title": "18 Months", "artists": []}, ALBUM_ID)
     assert all(m.is_unique for m in album.provider_mappings)
+
+
+def test_drop_premium_formats_compares_the_base_itag():
+    formats = [{"format_id": "141"}, {"format_id": "141-drc"}, {"format_id": "140"}, {"format_id": "251-drc"}]
+    kept = ytmusic_free.playback_cookies.drop_premium_formats(formats)
+    assert [f["format_id"] for f in kept] == ["140", "251-drc"]
+
+
+def test_upload_track_edit_before_any_sync_loads_the_uploads_once(provider):
+    client = _authed(provider, uploads=[_upload("up1")])
+    provider._uploads_by_video = {}
+
+    assert asyncio.run(provider.library_remove("up1", ytmusic_free.MediaType.TRACK)) is False
+    assert asyncio.run(provider.library_add(_item(ytmusic_free.MediaType.TRACK, "up1", provider.instance_id))) is True
+
+    client.get_library_upload_songs.assert_called_once()
+    client.rate_song.assert_not_called()
