@@ -221,6 +221,7 @@ See **[WATCHER_ADDON.md](WATCHER_ADDON.md)** for the manual procedure, troublesh
 Authentication is **not required** for search, browse, and playback. However, adding a browser cookie unlocks:
 
 - Library sync (liked songs, saved albums, playlists, subscribed artists)
+- Your own uploads (YouTube Music **Library → Uploads**): synced as tracks, collected in an **Uploaded Songs** playlist, and playable. Opt-in: turn on **Include my uploaded songs** in the provider settings. Playing an upload hands the cookie to yt-dlp in memory (catalog playback stays anonymous), and works only for a personal account at account index 0, not a brand account
 - Personalized recommendations (home feed)
 - Library editing (add/remove items)
 
@@ -259,6 +260,7 @@ Your cookie is stored by the server itself, in the encrypted provider config it 
 | Album / playlist tracks | ✅ | ✅ |
 | Library sync (songs, albums, playlists) | ❌ | ✅ |
 | Library artists (subscriptions + liked) | ❌ | ✅ |
+| Your uploads (sync, "Uploaded Songs" playlist, playback) | ❌ | ✅ |
 | Personalized recommendations | ❌ | ✅ |
 | Library editing (add/remove) | ❌ | ✅ |
 | Multiple accounts side by side | ✅ | ✅ |
