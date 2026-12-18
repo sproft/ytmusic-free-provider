@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 import types
 from unittest.mock import MagicMock
@@ -1801,9 +1802,11 @@ def test_search_artist_dispatches_with_artists_filter(provider):
 
 
 def test_search_track_dispatches_with_songs_then_videos_filter(provider):
-    """A track search runs the songs filter and then the videos filter: the
-    songs tab only sees the YTM catalog, so live recordings and other plain
-    YouTube uploads would otherwise never surface (issue #77)."""
+    """A track search runs the songs filter and the videos filter: the songs
+    tab only sees the YTM catalog, so live recordings and other plain YouTube
+    uploads would otherwise never surface (issue #77). The calls run
+    concurrently, so only the set is fixed; ranking songs above videos is
+    covered by test_search_merges_videos_below_catalog_songs."""
     captured = []
 
     def _search(query, filter, limit):
@@ -1814,7 +1817,7 @@ def test_search_track_dispatches_with_songs_then_videos_filter(provider):
     mock.search = _search
     provider._ytmusic = mock
     asyncio.run(provider.search("foo", [MediaType.TRACK], limit=3))
-    assert captured == ["songs", "videos"]
+    assert sorted(captured) == ["songs", "videos"]
 
 
 def test_search_without_tracks_never_calls_videos_filter(provider):
@@ -1832,15 +1835,16 @@ def test_search_without_tracks_never_calls_videos_filter(provider):
     asyncio.run(
         provider.search("foo", [MediaType.ARTIST, MediaType.PLAYLIST], limit=3)
     )
-    assert captured == ["artists", "playlists"]
+    assert sorted(captured) == ["artists", "playlists"]
 
 
 def test_search_multi_type_runs_filtered_call_per_type(provider):
     """Multi-type search issues one filtered call per type, not one unfiltered
     call. An unfiltered YTM search skews to songs/videos, so artists and
-    playlists rarely surface (issue #18). The extra videos pass for tracks
-    (issue #77) always runs last, so catalog songs rank above videos in the
-    merged track list."""
+    playlists rarely surface (issue #18). The calls run concurrently, so the
+    order they start in is not fixed; the extra videos pass for tracks
+    (issue #77) still merges last, see
+    test_search_merges_videos_below_catalog_songs."""
     captured = []
 
     def _search(query, filter, limit):
@@ -1857,8 +1861,33 @@ def test_search_multi_type_runs_filtered_call_per_type(provider):
             limit=3,
         )
     )
-    assert captured == ["artists", "albums", "songs", "playlists", "videos"]
+    assert sorted(captured) == ["albums", "artists", "playlists", "songs", "videos"]
     assert None not in captured
+
+
+def test_search_runs_filtered_calls_concurrently(provider):
+    """The per-type calls run side by side, not one after another: each is a
+    full YTM round trip (about a second, more behind a proxy), so a six-filter
+    voice search spent five to ten seconds just waiting. A barrier that every
+    call must reach before any may return only clears when all are in flight."""
+    filters = ["artists", "albums", "songs", "playlists", "videos"]
+    barrier = threading.Barrier(len(filters), timeout=5)
+
+    def _search(query, filter, limit):
+        barrier.wait()
+        return []
+
+    mock = MagicMock()
+    mock.search = _search
+    provider._ytmusic = mock
+    asyncio.run(
+        provider.search(
+            "foo",
+            [MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK, MediaType.PLAYLIST],
+            limit=3,
+        )
+    )
+    assert not barrier.broken
 
 
 def test_search_one_failing_filter_does_not_sink_others(provider):
@@ -4399,7 +4428,22 @@ def test_playlist_caches_carry_the_playlist_version(method):
     assert args.get("cache_checksum") == ytm.PLAYLIST_CACHE_VERSION
 
 
-@pytest.mark.parametrize("method", ["get_album", "get_artist", "get_artist_albums"])
+def test_artist_albums_cache_carries_its_own_version():
+    """Artist pages cached before the full-discography fix become misses.
+
+    Those lists held only the ten-release preview (issue #109), and the
+    artist cache would have kept serving them for a week, then once more as
+    stale data. The version is separate from TRACK_CACHE_VERSION, so a track
+    parser bump leaves these lists warm.
+    """
+    from ytmusic_free import YoutubeMusicFreeProvider
+
+    args = YoutubeMusicFreeProvider.get_artist_albums.__ma_cache__
+    assert ytm.ARTIST_ALBUMS_CACHE_VERSION
+    assert args.get("cache_checksum") == ytm.ARTIST_ALBUMS_CACHE_VERSION
+
+
+@pytest.mark.parametrize("method", ["get_album", "get_artist"])
 def test_album_and_artist_caches_survive_a_track_parser_bump(method):
     """The album-year lookup runs get_album up to 40 times per page (#53).
 
@@ -4968,6 +5012,252 @@ def test_get_artist_albums_ytm_error_returns_empty(provider):
     )
     provider._ytmusic = mock
     assert asyncio.run(provider.get_artist_albums("UCbroken")) == []
+
+
+# ---------------------------------------------------------------------------
+# Artist discography (issue #109)
+#
+# get_artist embeds a preview of about ten releases per shelf. A shelf with
+# more carries browseId and params for get_artist_albums, which returns the
+# whole list. The shapes below are what ytmusicapi 1.12.3 (the version Music
+# Assistant 2.10.15 and 2.11.0 pin) returned on 2026-12-18: preview albums
+# carry an empty "artists" list and no "type", preview singles carry a "type",
+# and full-list entries carry "type" and "playlistId" but neither "artists"
+# nor "isExplicit".
+# ---------------------------------------------------------------------------
+
+_PAGE_ARTIST_ID = "UCpage000000000000000000"
+_REQUESTED_ARTIST_ID = "UCrequested0000000000000"
+
+
+def _preview_album(browse_id, explicit=False):
+    return {
+        "title": f"Album {browse_id}",
+        "artists": [],
+        "browseId": browse_id,
+        "audioPlaylistId": f"OLAK5uy_{browse_id}",
+        "thumbnails": [],
+        "isExplicit": explicit,
+        "year": "2020",
+    }
+
+
+def _preview_single(browse_id, kind="Single"):
+    return {
+        "title": f"Single {browse_id}",
+        "browseId": browse_id,
+        "thumbnails": [],
+        "type": kind,
+        "year": "2021",
+    }
+
+
+def _full_release(browse_id, kind):
+    return {
+        "browseId": browse_id,
+        "playlistId": f"OLAK5uy_{browse_id}",
+        "title": f"Release {browse_id}",
+        "thumbnails": [],
+        "type": kind,
+        "year": "2022",
+    }
+
+
+def _shelf(results, params=None):
+    """A get_artist shelf; with params it links to a full list ("more")."""
+    if params is None:
+        return {"browseId": None, "results": results}
+    return {"browseId": "MPADUCpage", "params": params, "results": results}
+
+
+def _discography_client(albums=None, singles=None, full_lists=None):
+    """A ytmusicapi stand-in whose get_artist_albums answers per params value.
+
+    get_artist reports a channelId other than the requested id, as it does for
+    most artists.
+    """
+    mock = MagicMock()
+    artist = {"name": "Page Artist", "channelId": _PAGE_ARTIST_ID}
+    if albums is not None:
+        artist["albums"] = albums
+    if singles is not None:
+        artist["singles"] = singles
+    mock.get_artist.return_value = artist
+    full_lists = full_lists or {}
+
+    def _get_artist_albums(browse_id, params, limit=None):
+        result = full_lists[params]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    mock.get_artist_albums.side_effect = _get_artist_albums
+    return mock
+
+
+def test_get_artist_albums_lists_every_release_past_the_preview(provider):
+    """Albums beyond the preview and the singles shelf both reach the page."""
+    provider._ytmusic = _discography_client(
+        albums=_shelf([_preview_album("MPREb_a0"), _preview_album("MPREb_a1")], "albums-more"),
+        singles=_shelf([_preview_single("MPREb_s0")], "singles-more"),
+        full_lists={
+            "albums-more": [_full_release(f"MPREb_a{i}", "Album") for i in range(3)],
+            "singles-more": [_full_release("MPREb_s0", "Single"), _full_release("MPREb_s1", "EP")],
+        },
+    )
+
+    albums = asyncio.run(provider.get_artist_albums(_REQUESTED_ARTIST_ID))
+
+    assert [(a.item_id, a.album_type) for a in albums] == [
+        ("MPREb_a0", AlbumType.ALBUM),
+        ("MPREb_a1", AlbumType.ALBUM),
+        ("MPREb_a2", AlbumType.ALBUM),
+        ("MPREb_s0", AlbumType.SINGLE),
+        ("MPREb_s1", AlbumType.EP),
+    ]
+    calls = provider._ytmusic.get_artist_albums.call_args_list
+    assert sorted(call.args for call in calls) == [
+        ("MPADUCpage", "albums-more"),
+        ("MPADUCpage", "singles-more"),
+    ]
+    assert all(call.kwargs == {"limit": ytm.ARTIST_RELEASES_LIMIT} for call in calls)
+
+
+def test_get_artist_albums_credits_every_release_to_the_page_artist(provider):
+    """Shelf entries name no artist, so each is credited to the page's artist.
+
+    Preview albums arrive with an empty "artists" list on ytmusicapi 1.12.3,
+    which a check for a missing key let through with no artist at all.
+    """
+    provider._ytmusic = _discography_client(
+        albums=_shelf([_preview_album("MPREb_a0")], "albums-more"),
+        singles=_shelf([_preview_single("MPREb_s0")]),
+        full_lists={
+            "albums-more": [_full_release("MPREb_a0", "Album"), _full_release("MPREb_a1", "Album")],
+        },
+    )
+
+    albums = asyncio.run(provider.get_artist_albums(_REQUESTED_ARTIST_ID))
+
+    assert len(albums) == 3
+    for album in albums:
+        assert [(a.item_id, a.name) for a in album.artists] == [(_PAGE_ARTIST_ID, "Page Artist")]
+
+
+def test_get_artist_albums_takes_a_complete_preview_as_it_is(provider):
+    """A shelf without browseId and params has nothing more to fetch."""
+    provider._ytmusic = _discography_client(
+        albums=_shelf([_preview_album("MPREb_a0"), _preview_album("MPREb_a1")]),
+        singles=_shelf([_preview_single("MPREb_s0", kind="EP")]),
+    )
+
+    albums = asyncio.run(provider.get_artist_albums(_REQUESTED_ARTIST_ID))
+
+    provider._ytmusic.get_artist_albums.assert_not_called()
+    # Preview albums carry no type; everything on the albums shelf is an album.
+    assert [(a.item_id, a.album_type) for a in albums] == [
+        ("MPREb_a0", AlbumType.ALBUM),
+        ("MPREb_a1", AlbumType.ALBUM),
+        ("MPREb_s0", AlbumType.EP),
+    ]
+
+
+def test_get_artist_albums_keeps_the_preview_when_the_full_list_fails(provider):
+    """A failed full-list fetch lists the preview instead of erroring (issue #18).
+
+    Seen live: YouTube Music answers the album list of some very large
+    catalogues with "Something went wrong", which ytmusicapi raises as a
+    KeyError quoting the whole response. The warning names only the type.
+    """
+    parse_error = KeyError(
+        "Unable to find 'musicCarouselShelfRenderer' using path "
+        "['musicCarouselShelfRenderer', 'contents'] on {'itemSectionRenderer': "
+        "{'contents': [{'messageRenderer': ... 'Something went wrong' ...}]}}"
+    )
+    provider._ytmusic = _discography_client(
+        albums=_shelf([_preview_album("MPREb_a0")], "albums-more"),
+        singles=_shelf([_preview_single("MPREb_s0")], "singles-more"),
+        full_lists={
+            "albums-more": parse_error,
+            "singles-more": [_full_release("MPREb_s0", "Single"), _full_release("MPREb_s1", "Single")],
+        },
+    )
+    handler = _attach_capture(provider)
+
+    albums = asyncio.run(provider.get_artist_albums(_REQUESTED_ARTIST_ID))
+
+    assert [a.item_id for a in albums] == ["MPREb_a0", "MPREb_s0", "MPREb_s1"]
+    warnings = [r.getMessage() for r in handler.records if r.levelname == "WARNING"]
+    assert warnings == [
+        "Could not fetch all albums of Page Artist (KeyError), listing the 1 from the artist page"
+    ]
+    debug = [r.getMessage() for r in handler.records if r.levelname == "DEBUG"]
+    assert any("Something went wrong" in message for message in debug)
+
+
+def test_get_artist_albums_types_untyped_album_shelf_entries(provider):
+    """Entries on the albums shelf with no type, or a None one, are albums."""
+    untyped = _preview_album("MPREb_a1")
+    untyped["type"] = None
+    upcoming = _preview_album("MPREb_a2")
+    upcoming["type"] = "Upcoming Album"
+    provider._ytmusic = _discography_client(
+        albums=_shelf([_preview_album("MPREb_a0"), untyped, upcoming]),
+    )
+
+    albums = asyncio.run(provider.get_artist_albums(_REQUESTED_ARTIST_ID))
+
+    # A type YouTube Music did give is kept, unknown or not.
+    assert [(a.item_id, a.album_type) for a in albums] == [
+        ("MPREb_a0", AlbumType.ALBUM),
+        ("MPREb_a1", AlbumType.ALBUM),
+        ("MPREb_a2", AlbumType.UNKNOWN),
+    ]
+
+
+def test_get_artist_albums_never_lists_fewer_than_the_preview(provider):
+    """A full list that comes back short still lists every preview release."""
+    provider._ytmusic = _discography_client(
+        albums=_shelf([_preview_album("MPREb_a0"), _preview_album("MPREb_a1")], "albums-more"),
+        full_lists={"albums-more": [_full_release("MPREb_a1", "Album")]},
+    )
+
+    albums = asyncio.run(provider.get_artist_albums(_REQUESTED_ARTIST_ID))
+
+    assert [a.item_id for a in albums] == ["MPREb_a1", "MPREb_a0"]
+
+
+def test_get_artist_albums_keeps_preview_details_on_full_list_entries(provider):
+    """The full list drops the explicit badge and names the playlist playlistId."""
+    provider._ytmusic = _discography_client(
+        albums=_shelf([_preview_album("MPREb_a0", explicit=True)], "albums-more"),
+        full_lists={
+            "albums-more": [_full_release("MPREb_a0", "Album"), _full_release("MPREb_a1", "Album")],
+        },
+    )
+
+    first, second = asyncio.run(provider.get_artist_albums(_REQUESTED_ARTIST_ID))
+
+    assert first.metadata.explicit is True
+    assert [next(iter(a.provider_mappings)).url for a in (first, second)] == [
+        f"{ytm.YTM_DOMAIN}/playlist?list=OLAK5uy_MPREb_a0",
+        f"{ytm.YTM_DOMAIN}/playlist?list=OLAK5uy_MPREb_a1",
+    ]
+
+
+def test_get_artist_albums_lists_a_release_once(provider):
+    """A release found on both shelves is listed once, as the first shelf has it."""
+    provider._ytmusic = _discography_client(
+        albums=_shelf([_preview_album("MPREb_x")]),
+        singles=_shelf([_preview_single("MPREb_x"), _preview_single("MPREb_s0")]),
+    )
+
+    albums = asyncio.run(provider.get_artist_albums(_REQUESTED_ARTIST_ID))
+
+    assert [(a.item_id, a.album_type) for a in albums] == [
+        ("MPREb_x", AlbumType.ALBUM),
+        ("MPREb_s0", AlbumType.SINGLE),
+    ]
 
 
 def test_get_artist_toptracks_non_channel_id_returns_empty(provider):

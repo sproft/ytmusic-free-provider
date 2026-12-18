@@ -24,7 +24,7 @@ from __future__ import annotations
 # never reach an install. And Music Assistant would throw it away anyway:
 # ProviderManifest has no version field and mashumaro drops unknown keys, so the
 # manifest object handed to the provider never carries one. See issue #68.
-__version__ = "1.2.4"
+__version__ = "1.2.6"
 
 import asyncio
 import copy
@@ -263,6 +263,33 @@ ARTIST_CACHE_TTL = 7 * 24 * 3600
 # over on their own.
 # 2: THUMB fallback for video uploads (issue #90).
 TRACK_CACHE_VERSION = "2"
+
+# Stored as the cache checksum on get_artist_albums. Music Assistant treats an
+# entry whose checksum differs as a miss, so bumping this when a change alters
+# which releases an artist page lists retires each cached list on its next
+# lookup instead of after ARTIST_CACHE_TTL. Kept apart from TRACK_CACHE_VERSION:
+# a track parser change leaves these lists as they are, and the album-year
+# lookups never read them.
+# 2: list each release shelf in full instead of its preview, singles and EPs
+#    included (issue #109).
+ARTIST_ALBUMS_CACHE_VERSION = "2"
+
+# The shelves of an artist page that hold releases, in the order the releases
+# are listed. get_artist embeds a preview of about ten items per shelf. A shelf
+# with more carries the browseId and params that get_artist_albums takes for
+# the full list (issue #109). "singles" is the shelf YouTube Music titles
+# "Singles & EPs".
+ARTIST_RELEASE_SHELVES = ("albums", "singles")
+
+# Most releases fetched per shelf. Music Assistant caps a provider's artist
+# discography at the same figure (ARTIST_ALBUMS_LIMIT), so that opening one
+# artist never costs a number of requests that grows with the catalogue. It is
+# also the size of the first page YouTube Music serves, so a shelf costs one
+# request. Measured on 2026-12-18: 26 albums for Metallica, 92 singles and EPs
+# for Taylor Swift, 129 albums for Hans Zimmer (capped to the first 100 in
+# YouTube Music's own order, which starts with the newest) and well over 300
+# singles for Johann Sebastian Bach.
+ARTIST_RELEASES_LIMIT = 100
 
 # Song radio is meant to differ each time it is asked for, so it gets a short
 # window: long enough that paging through a queue is stable, short enough that
@@ -736,6 +763,31 @@ def _normalize_watch_track(track_obj: dict[str, Any]) -> dict[str, Any]:
     if not normalized.get("thumbnails") and (thumb := normalized.get("thumbnail")):
         normalized["thumbnails"] = thumb if isinstance(thumb, list) else [thumb]
     return normalized
+
+
+def _merge_artist_shelf(
+    full: list[dict[str, Any]], preview: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Combine an artist shelf's full release list with its preview.
+
+    ``get_artist_albums`` returns every release but drops the explicit badge
+    that the preview entries from ``get_artist`` carry, so the preview's fields
+    fill the gaps on the releases both lists share. Preview releases missing
+    from the full list are kept at the end: a full list that comes back short
+    must not leave the artist page with fewer releases than before (issue #109).
+    """
+    preview_by_id = {item["browseId"]: item for item in preview if item.get("browseId")}
+    merged: list[dict[str, Any]] = []
+    for item in full:
+        if not isinstance(item, dict):
+            continue
+        release = dict(item)
+        for key, value in preview_by_id.get(release.get("browseId"), {}).items():
+            release.setdefault(key, value)
+        merged.append(release)
+    listed = {release.get("browseId") for release in merged}
+    merged.extend(dict(item) for item in preview if item.get("browseId") not in listed)
+    return merged
 
 
 def _rank_audio_format(fmt: dict[str, Any], prefer_quality: bool) -> tuple[float, float]:
@@ -1814,16 +1866,22 @@ class YoutubeMusicFreeProvider(MusicProvider):
         if MediaType.TRACK in media_types:
             filters.append(SEARCH_FILTER_VIDEOS)
 
+        # Each filter is a full YTM round trip, so they run concurrently;
+        # gather keeps the results in filter order, which the songs-before-
+        # videos ranking below relies on. return_exceptions keeps categories
+        # independent: one failing filter must not sink the others.
+        outcomes = await asyncio.gather(
+            *(_search_type(ytm_filter) for ytm_filter in filters),
+            return_exceptions=True,
+        )
         results: list[tuple[str, dict]] = []
-        for ytm_filter in filters:
-            # Keep categories independent: one failing filter must not sink
-            # the others.
-            try:
-                results.extend(
-                    (ytm_filter, item) for item in await _search_type(ytm_filter)
-                )
-            except Exception as err:  # noqa: BLE001
-                self.logger.debug("search filter %s failed: %s", ytm_filter, err)
+        for ytm_filter, outcome in zip(filters, outcomes):
+            if isinstance(outcome, Exception):
+                self.logger.debug("search filter %s failed: %s", ytm_filter, outcome)
+                continue
+            if isinstance(outcome, BaseException):  # cancellation is not a failed filter
+                raise outcome
+            results.extend((ytm_filter, item) for item in outcome)
 
         # Tracks are collected per pass instead of straight into the result.
         # Music Assistant truncates the merged track list to `limit` before it
@@ -2323,21 +2381,96 @@ class YoutubeMusicFreeProvider(MusicProvider):
             provider_mappings={mapping},
         )
 
-    @use_cache(ARTIST_CACHE_TTL, allow_expired_cache=True)
+    @use_cache(
+        ARTIST_CACHE_TTL,
+        allow_expired_cache=True,
+        cache_checksum=ARTIST_ALBUMS_CACHE_VERSION,
+    )
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """Get a list of albums for the given artist."""
+        """Get an artist's albums, singles and EPs.
+
+        The artist page used to list only the preview that get_artist embeds:
+        about ten albums and no singles at all (issue #109). Each release shelf
+        with more now links to its full list, which is fetched here.
+        """
         artist_obj = await self._fetch_artist_obj(prov_artist_id)
         if not artist_obj:
             return []
-        albums = []
-        for album_obj in artist_obj.get("albums", {}).get("results", []):
-            with suppress(InvalidDataError, KeyError, TypeError):
-                if "artists" not in album_obj:
-                    album_obj["artists"] = [
-                        {"id": artist_obj.get("channelId"), "name": artist_obj.get("name")}
-                    ]
-                albums.append(self._parse_album(album_obj, album_obj.get("browseId")))
+        artist_name = artist_obj.get("name") or prov_artist_id
+        shelves = [
+            (shelf, artist_obj[shelf])
+            for shelf in ARTIST_RELEASE_SHELVES
+            if isinstance(artist_obj.get(shelf), dict)
+        ]
+        # One round trip per shelf, so they run at once. Each falls back to its
+        # own preview on failure, so nothing here raises.
+        shelf_releases = await asyncio.gather(
+            *(self._artist_shelf_releases(artist_name, shelf, data) for shelf, data in shelves)
+        )
+        # Releases on an artist page name no artist (preview albums carry an
+        # empty list, the other entries no list at all), so each is credited
+        # to the page's artist under the id get_artist reports for it.
+        page_artist = {
+            "id": artist_obj.get("channelId") or prov_artist_id,
+            "name": artist_obj.get("name"),
+        }
+        albums: list[Album] = []
+        seen: set[str] = set()
+        for (shelf, _data), releases in zip(shelves, shelf_releases):
+            for album_obj in releases:
+                browse_id = album_obj.get("browseId")
+                if not browse_id or browse_id in seen:
+                    continue
+                seen.add(browse_id)
+                if not album_obj.get("artists"):
+                    album_obj["artists"] = [dict(page_artist)]
+                if shelf == "albums" and not album_obj.get("type"):
+                    # The full list types every release on this shelf "Album";
+                    # its preview entries mostly carry no type.
+                    album_obj["type"] = "Album"
+                if not album_obj.get("audioPlaylistId") and album_obj.get("playlistId"):
+                    album_obj["audioPlaylistId"] = album_obj["playlistId"]
+                with suppress(InvalidDataError, KeyError, TypeError):
+                    albums.append(self._parse_album(album_obj, browse_id))
         return albums
+
+    async def _artist_shelf_releases(
+        self, artist_name: str, shelf: str, data: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Return every release on one shelf of an artist page.
+
+        A shelf without browseId and params has no "more" link, so its preview
+        is the whole shelf. If fetching the full list fails, the preview is
+        returned and the page lists what it listed before: artist pages degrade
+        instead of raising (issue #18). That does happen: YouTube Music answers
+        the album list of some very large catalogues with "Something went
+        wrong", which ytmusicapi 1.12.3 raises as a KeyError (Johann Sebastian
+        Bach, every attempt on 2026-12-18).
+        """
+        preview = [item for item in data.get("results") or [] if isinstance(item, dict)]
+        browse_id, params = data.get("browseId"), data.get("params")
+        if not (browse_id and params):
+            return [dict(item) for item in preview]
+        try:
+            full = await asyncio.to_thread(
+                self._ytmusic.get_artist_albums,
+                browse_id,
+                params,
+                limit=ARTIST_RELEASES_LIMIT,
+            )
+        except Exception as err:  # noqa: BLE001
+            # ytmusicapi's parse errors quote the whole response, so the
+            # warning names the error type and the message goes to debug.
+            self.logger.warning(
+                "Could not fetch all %s of %s (%s), listing the %d from the artist page",
+                shelf,
+                artist_name,
+                type(err).__name__,
+                len(preview),
+            )
+            self.logger.debug("get_artist_albums failed for %s of %s: %s", shelf, artist_name, err)
+            return [dict(item) for item in preview]
+        return _merge_artist_shelf(full or [], preview)
 
     @use_cache(ARTIST_CACHE_TTL, allow_expired_cache=True, cache_checksum=TRACK_CACHE_VERSION)
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:

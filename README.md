@@ -255,7 +255,7 @@ Your cookie is stored by the server itself, in the encrypted provider config it 
 | Add by pasting a YouTube / YTM link | ✅ | ✅ |
 | Trim a video with `@start-end` timestamps | ✅ | ✅ |
 | Stream audio | ✅ | ✅ |
-| Artist top tracks / albums | ✅ | ✅ |
+| Artist top tracks / discography (albums, singles and EPs) | ✅ | ✅ |
 | Similar tracks (song radio) | ✅ | ✅ |
 | Album / playlist tracks | ✅ | ✅ |
 | Library sync (songs, albums, playlists) | ❌ | ✅ |
