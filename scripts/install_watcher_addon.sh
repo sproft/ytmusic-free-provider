@@ -671,8 +671,7 @@ while true; do
     read -r -t 60 EV <&3 || RC=\$?
     if [ "\$RC" -eq 0 ]; then
         case "\$EV" in
-            *music_assistant*) resolve_ma >/dev/null 2>&1 || true ;;
-            *) continue ;;
+            *music_assistant*) resolve_ma || true ;;
         esac
     elif [ "\$RC" -le 128 ]; then
         sleep 5
