@@ -608,13 +608,13 @@ else
     echo "[\$(date)] MA not running, waiting..."
 fi
 
-echo "[\$(date)] Polling for MA container changes every 10s..."
+echo "[\$(date)] Watching MA container starts (docker events; 60s safety pass)..."
 MISSING_SINCE=0
 MISSING_WARNED=0
 LAST_UPDATE=\$(date +%s)
 [ -z "\$LAST_ID" ] && MISSING_SINCE=\$(date +%s)
-while true; do
-    sleep 10
+
+check_once() {
     CUR_ID=\$(docker ps -q --no-trunc --filter name="\$MA" 2>/dev/null)
     if [ -n "\$CUR_ID" ] && [ "\$CUR_ID" != "\$LAST_ID" ]; then
         echo "[\$(date)] New MA container (\${CUR_ID:0:12}), reinstalling..."
@@ -654,6 +654,31 @@ while true; do
             fi
         fi
     fi
+}
+
+# docker events blocks while nothing happens: no 10 s wakeups, and a new MA
+# container is seen at once instead of up to 10 s later. A read that times out
+# (60 s) is the safety pass (auto-update timer, a missed event); a read that
+# ends means the event stream died and is reopened.
+events_open() {
+    exec 3< <(docker events --filter type=container --filter event=start --format '{{.Actor.Attributes.name}}' 2>/dev/null)
+}
+
+events_open
+while true; do
+    EV=""
+    RC=0
+    read -r -t 60 EV <&3 || RC=\$?
+    if [ "\$RC" -eq 0 ]; then
+        case "\$EV" in
+            *music_assistant*) resolve_ma >/dev/null 2>&1 || true ;;
+            *) continue ;;
+        esac
+    elif [ "\$RC" -le 128 ]; then
+        sleep 5
+        events_open
+    fi
+    check_once
 done
 EOF
 chmod +x "$ADDON_DIR/run.sh" 2>/dev/null || true

@@ -263,9 +263,12 @@ Your cookie is stored by the server itself, in the encrypted provider config it 
 | Your uploads (sync, "Uploaded Songs" playlist, playback) | ❌ | ✅ |
 | Personalized recommendations | ❌ | ✅ |
 | Library editing (add/remove) | ❌ | ✅ |
+| Like / dislike / clear track ratings (synced to YouTube Music) | ❌ | ✅ |
 | Multiple accounts side by side | ✅ | ✅ |
 | Podcasts: search, browse a show, play episodes | ✅ | ✅ |
 | Podcast library sync (subscribed shows) | ❌ | ✅ |
+
+> **Ratings.** Liking a track adds it to your YouTube Music liked songs. Music Assistant 2.11 and newer also send dislike and clear separately; older versions only pass a boolean, so there unliking clears the rating rather than disliking it.
 
 > **Podcasts.** Search for a show, open it to see its most recent episodes, and play them. This works without an account, since YouTube answers all three anonymously. Episode length comes from YouTube; playback position is tracked by the server itself, because YouTube does not report one.
 >

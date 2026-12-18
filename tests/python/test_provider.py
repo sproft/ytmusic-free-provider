@@ -5484,6 +5484,73 @@ def test_library_remove_track_error_returns_false(provider):
 
 
 # ---------------------------------------------------------------------------
+# set_favorite — like / dislike / clear synced to the YouTube Music rating
+# ---------------------------------------------------------------------------
+
+
+def test_favorite_tracks_edit_feature_declared():
+    assert ProviderFeature.FAVORITE_TRACKS_EDIT in ytm.AUTHENTICATED_FEATURES
+
+
+def test_set_favorite_true_likes_the_song(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, True))
+    mock.rate_song.assert_called_once_with("vid12345678", "LIKE")
+
+
+def test_set_favorite_none_clears_the_rating(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, None))
+    mock.rate_song.assert_called_once_with("vid12345678", "INDIFFERENT")
+
+
+def test_set_favorite_false_dislikes_on_tristate_ma(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    provider.mass = types.SimpleNamespace(music=types.SimpleNamespace(favorites=object()))
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, False))
+    mock.rate_song.assert_called_once_with("vid12345678", "DISLIKE")
+
+
+def test_set_favorite_false_unlikes_on_ma_without_dislike(provider):
+    """MA 2.10 passes False to mean unfavorite; it must not thumbs-down."""
+    mock = _make_authed_provider_with_rate_song(provider)
+    provider.mass = types.SimpleNamespace(music=types.SimpleNamespace())
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, False))
+    mock.rate_song.assert_called_once_with("vid12345678", "INDIFFERENT")
+
+
+def test_set_favorite_strips_trim_window(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    asyncio.run(provider.set_favorite("vid12345678@30-90", MediaType.TRACK, True))
+    mock.rate_song.assert_called_once_with("vid12345678", "LIKE")
+
+
+def test_set_favorite_ignores_unauthenticated(provider):
+    provider._authenticated = False
+    mock = MagicMock()
+    provider._ytmusic = mock
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, True))
+    mock.rate_song.assert_not_called()
+
+
+def test_set_favorite_ignores_non_tracks(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.ALBUM, True))
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.ARTIST, False))
+    mock.rate_song.assert_not_called()
+
+
+def test_set_favorite_swallows_rate_errors(provider):
+    provider._authenticated = True
+    mock = MagicMock()
+    mock.rate_song = MagicMock(
+        side_effect=RuntimeError("Server returned HTTP 500: Internal Server Error.")
+    )
+    provider._ytmusic = mock
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, True))
+
+
+# ---------------------------------------------------------------------------
 # Cookie sanity warning (issue #6 follow-up)
 # ---------------------------------------------------------------------------
 
