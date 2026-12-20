@@ -60,6 +60,17 @@ REQUIRED_PROVIDER_HOOKS = {
     "get_recommendation_items": ("row_id",),
 }
 
+# Passed by name to on_played, which drives the history option; a rename would fail
+# every report inside a background task without a trace in the UI.
+ON_PLAYED_KWARGS = (
+    "media_type",
+    "prov_item_id",
+    "fully_played",
+    "position",
+    "media_item",
+    "is_playing",
+)
+
 # The base-class pattern that turns a declared feature into a hard failure:
 # ``if ProviderFeature.X in self.supported_features: raise NotImplementedError``.
 # Only the positive form. ``browse`` uses ``not in`` and falls back instead.
@@ -100,6 +111,7 @@ def main() -> None:
     print(f"BYPASS_CACHE ok: {BYPASS_CACHE!r}")
 
     check_provider_hooks(provider)
+    check_on_played_contract(provider)
     check_auth_notice_contract()
     print("server contract ok")
 
@@ -149,6 +161,24 @@ def check_provider_hooks(provider) -> None:
             f"and does not override them: {', '.join(sorted(unhandled))}. See issue #96."
         )
     print(f"provider hooks ok: {', '.join(REQUIRED_PROVIDER_HOOKS)}")
+
+
+def check_on_played_contract(provider) -> None:
+    """Fail when on_played no longer takes the arguments the server passes by name."""
+    from music_assistant.models.music_provider import MusicProvider
+
+    kwargs = dict.fromkeys(ON_PLAYED_KWARGS)
+    for label, fn in (
+        ("base", MusicProvider.on_played),
+        ("provider", provider.YoutubeMusicFreeProvider.on_played),
+    ):
+        try:
+            inspect.signature(fn).bind(None, **kwargs)
+        except TypeError as err:
+            raise SystemExit(
+                f"{label} on_played() no longer takes {ON_PLAYED_KWARGS}: {err}"
+            ) from err
+    print("on_played signature ok")
 
 
 def check_auth_notice_contract() -> None:
