@@ -5498,10 +5498,11 @@ def test_set_favorite_true_likes_the_song(provider):
     mock.rate_song.assert_called_once_with("vid12345678", "LIKE")
 
 
-def test_set_favorite_none_clears_the_rating(provider):
+def test_set_favorite_none_leaves_the_rating_alone(provider):
+    """A cleared heart must not unlike: a liked song is a library song."""
     mock = _make_authed_provider_with_rate_song(provider)
     asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, None))
-    mock.rate_song.assert_called_once_with("vid12345678", "INDIFFERENT")
+    mock.rate_song.assert_not_called()
 
 
 def test_set_favorite_false_dislikes_on_tristate_ma(provider):
@@ -5511,12 +5512,12 @@ def test_set_favorite_false_dislikes_on_tristate_ma(provider):
     mock.rate_song.assert_called_once_with("vid12345678", "DISLIKE")
 
 
-def test_set_favorite_false_unlikes_on_ma_without_dislike(provider):
-    """MA 2.10 passes False to mean unfavorite; it must not thumbs-down."""
+def test_set_favorite_false_leaves_the_rating_alone_on_ma_without_dislike(provider):
+    """MA 2.10 passes False to mean unfavorite; it must not thumbs-down or unlike."""
     mock = _make_authed_provider_with_rate_song(provider)
     provider.mass = types.SimpleNamespace(music=types.SimpleNamespace())
     asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, False))
-    mock.rate_song.assert_called_once_with("vid12345678", "INDIFFERENT")
+    mock.rate_song.assert_not_called()
 
 
 def test_set_favorite_strips_trim_window(provider):
@@ -5537,6 +5538,13 @@ def test_set_favorite_ignores_non_tracks(provider):
     mock = _make_authed_provider_with_rate_song(provider)
     asyncio.run(provider.set_favorite("vid12345678", MediaType.ALBUM, True))
     asyncio.run(provider.set_favorite("vid12345678", MediaType.ARTIST, False))
+    mock.rate_song.assert_not_called()
+
+
+def test_set_favorite_ignores_uploaded_songs(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    provider._uploads_by_video = {"vid12345678": object()}
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, True))
     mock.rate_song.assert_not_called()
 
 

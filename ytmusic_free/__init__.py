@@ -3882,7 +3882,12 @@ class YoutubeMusicFreeProvider(MusicProvider):
     async def set_favorite(
         self, prov_item_id: str, media_type: MediaType, favorite: bool | None
     ) -> None:
-        """Sync a track favourite (like / dislike / clear) to YouTube Music."""
+        """Sync a track favourite (like / dislike) to YouTube Music.
+
+        Clearing a favourite sends nothing: on this provider a liked song is a
+        library song, so un-rating it would also drop it from the library at the
+        next sync. Unliking stays the job of removing the track from the library.
+        """
         if media_type != MediaType.TRACK:
             return
         if not self._authenticated:
@@ -3890,9 +3895,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 "Ignoring set_favorite for %s: not authenticated", prov_item_id
             )
             return
-        # The id may carry a trim window ("VIDEOID@start-end"); only the bare
-        # video id rates.
-        video_id, _, _ = _split_track_id(prov_item_id)
+        await self._ensure_uploads_known(media_type)
+        if self._is_upload_item(prov_item_id, media_type):
+            return
         if favorite is True:
             rating = "LIKE"
         elif favorite is False:
@@ -3900,12 +3905,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
             # Older releases pass False for "remove from favourites", which is
             # a clear, not a dislike; they have no favourites controller.
             music = getattr(self.mass, "music", None)
-            if getattr(music, "favorites", None) is not None:
-                rating = "DISLIKE"
-            else:
-                rating = "INDIFFERENT"
+            if getattr(music, "favorites", None) is None:
+                return
+            rating = "DISLIKE"
         else:
-            rating = "INDIFFERENT"
+            return
+        # The id may carry a trim window ("VIDEOID@start-end"); only the bare
+        # video id rates.
+        video_id, _, _ = _split_track_id(prov_item_id)
         try:
             await asyncio.to_thread(self._ytmusic.rate_song, video_id, rating)
         except Exception as err:
