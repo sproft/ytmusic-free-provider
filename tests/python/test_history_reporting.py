@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlparse
 
@@ -37,10 +38,14 @@ def _response(status_code: int) -> MagicMock:
 
 @pytest.fixture
 def client(provider) -> MagicMock:
-    """Turn the option on and give the provider a client whose pings succeed."""
+    """Turn the option on and give the provider a client whose pings succeed.
+
+    The track counts as just streamed by this provider, as for a real playback.
+    """
     provider._report_history = True
     provider._history_warned = False
     provider._history_playbacks = {}
+    provider._history_streamed = {VIDEO_ID: time.monotonic()}
     provider._history_lock = asyncio.Lock()
     stub = MagicMock()
     stub.get_song = MagicMock(return_value=_song())
@@ -172,6 +177,47 @@ def test_a_track_playing_again_is_a_new_playback(provider, client, reports):
         _played(provider, position, is_playing=is_playing)
 
     assert client.get_song.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("reports", "segments"),
+    [
+        ([160, 70, 190, 100], [("0", "160"), ("160", "190")]),
+        ([130, 70, 100, 160], [("0", "130"), ("130", "160")]),
+    ],
+    ids=["second-queue-behind", "seek-back"],
+)
+def test_a_step_back_past_the_first_minute_continues_the_playback(
+    provider, client, reports, segments
+):
+    for position in reports:
+        _played(provider, position)
+
+    client.get_song.assert_called_once()
+    assert _segments(client) == segments
+
+
+def test_a_track_not_streamed_here_is_not_reported(provider, client):
+    """A track marked played through the API arrives as played to its end."""
+    provider._history_streamed = {}
+
+    _played(provider, 200, is_playing=False, fully_played=True)
+
+    client.get_song.assert_not_called()
+    client._send_get_request.assert_not_called()
+
+
+def test_streaming_a_track_here_lets_its_play_be_reported(provider, client):
+    provider._history_streamed = {}
+
+    async def _fmt(video_id):
+        return {"url": "https://stream.example/x", "ext": "m4a"}
+
+    provider._get_stream_format = _fmt
+    asyncio.run(provider.get_stream_details(VIDEO_ID, MediaType.TRACK))
+    _played(provider, 30)
+
+    client.get_song.assert_called_once_with(VIDEO_ID)
 
 
 def test_a_replay_skipped_early_ends_the_old_playback(provider, client):

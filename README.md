@@ -251,7 +251,7 @@ Your cookie is stored by the server itself, in the encrypted provider config it 
 YouTube Music builds its home feed, and with it this provider's recommendation rows, from what the account listens to, alongside its likes and subscriptions. Playback through this provider never reaches that history, so an account used only here keeps getting much the same feed. Turn on **Add played tracks to my YouTube Music history** in the provider settings to change that:
 
 - A track counts once it has played for 30 seconds, or to its end when it is shorter. Anything shorter is a skip and is not reported.
-- The provider then reports the playback the way YouTube Music's web player does: it announces the play, which puts the track into your history, and reports the time listened about every 30 seconds until the track ends. A pause continues the same play; playing the track again starts a new one.
+- The provider then reports the playback the way YouTube Music's web player does: it announces the play, which puts the track into your history, and reports the time listened about every 30 seconds until the track ends. A pause or a seek continues the same play; playing the track again from the start begins a new one.
 - Everything played from this provider counts, whoever plays it. If several people share the server, their music shapes this account's recommendations too.
 - YouTube history has to be on for the Google account (myactivity.google.com, YouTube History). While it is paused, YouTube does not save the plays.
 - Personal accounts only. With a brand account set the option stays off, because the reports cannot name a brand account.

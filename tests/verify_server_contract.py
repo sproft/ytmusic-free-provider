@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import typing
 
 # Parameters of ``music_assistant.controllers.cache.use_cache`` that the provider
 # passes. It decorates twelve methods, every one of them as
@@ -112,6 +113,7 @@ def main() -> None:
 
     check_provider_hooks(provider)
     check_on_played_contract(provider)
+    check_ytmusicapi_contract()
     check_auth_notice_contract()
     print("server contract ok")
 
@@ -179,6 +181,28 @@ def check_on_played_contract(provider) -> None:
                 f"{label} on_played() no longer takes {ON_PLAYED_KWARGS}: {err}"
             ) from err
     print("on_played signature ok")
+
+
+def check_ytmusicapi_contract() -> None:
+    """Fail when YTMusic._send_get_request no longer takes a URL as its only required argument.
+
+    The history pings call this private method; a change would fail them all with one warning.
+    """
+    import ytmusicapi
+
+    version = getattr(ytmusicapi, "__version__", "(unknown version)")
+    # The mixins' typing.Protocol declares an empty stub of it, which is not the method.
+    owner = next((c for c in ytmusicapi.YTMusic.__mro__ if "_send_get_request" in vars(c)), None)
+    if owner is None or typing.is_protocol(owner):
+        raise SystemExit(f"ytmusicapi {version} has no YTMusic._send_get_request() any more.")
+    try:
+        inspect.signature(owner._send_get_request).bind(None, "https://s.youtube.com/api/stats")
+    except TypeError as err:
+        raise SystemExit(
+            f"ytmusicapi {version}: YTMusic._send_get_request() no longer takes a URL "
+            f"as its only required argument: {err}"
+        ) from err
+    print(f"ytmusicapi {version} _send_get_request signature ok")
 
 
 def check_auth_notice_contract() -> None:

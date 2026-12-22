@@ -467,6 +467,11 @@ HISTORY_MIN_SECONDS = 30
 # A playback without a report for this long is over; the next play of the track starts anew.
 HISTORY_PLAYBACK_STALE_AFTER = 1800
 
+# A step back to within this many seconds of the start is the track playing again
+# (Music Assistant's first report of a new pass comes at 30 s). Any other step back
+# is a seek, or another queue playing the same track, and continues the playback.
+HISTORY_REPLAY_WITHIN = 60
+
 # Characters of the client playback nonce (cpn), YouTube's id for one playback.
 CPN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 
@@ -1486,6 +1491,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
     _history_warned: bool = False
     # Annotations only: handle_async_init assigns fresh ones per instance.
     _history_playbacks: dict[str, _HistoryPlayback]
+    # When this provider last streamed (or reported) each video, see on_played.
+    _history_streamed: dict[str, float]
     _history_lock: asyncio.Lock
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
@@ -1518,6 +1525,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
         self._report_history = False
         self._history_warned = False
         self._history_playbacks = {}
+        self._history_streamed = {}
         self._history_lock = asyncio.Lock()
         # Explicit None check: a plain `or True` would swallow a configured
         # False and pin every instance to the high-quality selector.
@@ -3193,6 +3201,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
         self.logger.debug(
             "Resolved stream format '%s' for track %s", stream_format.get("format"), video_id
         )
+        if self._report_history:
+            # on_played starts a history playback only for a track streamed here.
+            self._history_streamed[video_id] = time.monotonic()
 
         # Sit out any pre-roll ad window first (issue #51). Ahead of the
         # expiration maths below, so the TTL we report is measured from the
@@ -4251,8 +4262,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
         it is paused, skipped or ends. Once a track has played HISTORY_MIN_SECONDS
         (or to its end) a playback is started on YouTube, which adds it to the
         history; later calls report the time listened since the previous one, as
-        YouTube's own player does. A position before the last one reported means
-        the track is playing again. Failures only log.
+        YouTube's own player does. Only a track this provider streamed lately can
+        start a playback: a track marked played through the API also arrives here
+        as played to its end, without any playback. A step back to within
+        HISTORY_REPLAY_WITHIN of the start means the track is playing again; any
+        other step back continues the playback. Failures only log.
         """
         if not self._report_history or media_type != MediaType.TRACK:
             return
@@ -4270,12 +4284,23 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 for key, playback in self._history_playbacks.items()
                 if now - playback.reported_at < HISTORY_PLAYBACK_STALE_AFTER
             }
+            self._history_streamed = {
+                key: streamed_at
+                for key, streamed_at in self._history_streamed.items()
+                if now - streamed_at < HISTORY_PLAYBACK_STALE_AFTER
+            }
             playback = self._history_playbacks.get(video_id)
-            if playback is not None and media_time < playback.position:
+            if (
+                playback is not None
+                and media_time < playback.position
+                and played < HISTORY_REPLAY_WITHIN
+            ):
                 del self._history_playbacks[video_id]
                 playback = None
             if playback is None:
                 if played < HISTORY_MIN_SECONDS and not fully_played:
+                    return
+                if video_id not in self._history_streamed:
                     return
                 playback = await self._start_history_playback(video_id, offset)
                 if playback is None:
@@ -4283,6 +4308,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 self._history_playbacks[video_id] = playback
             await self._report_watchtime(playback, media_time)
             playback.reported_at = time.monotonic()
+            # Keeps the track current here, so a repeat that reuses its stream counts.
+            self._history_streamed[video_id] = playback.reported_at
             if fully_played and not is_playing:
                 self._history_playbacks.pop(video_id, None)
 
