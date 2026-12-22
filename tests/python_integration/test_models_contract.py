@@ -10,10 +10,26 @@ means Music Assistant changed under us, and both the provider and the stubs in
 from __future__ import annotations
 
 import dataclasses
+import json
+from pathlib import Path
 
 import pytest
 
 import ma_contract
+
+MANIFEST_PATH = Path(__file__).resolve().parents[2] / "ytmusic_free" / "manifest.json"
+
+
+def test_provider_manifest_keeps_the_links_the_provider_page_uses(real_models):
+    """Music Assistant parses manifest.json into ProviderManifest and drops unknown keys.
+
+    A renamed support_url would therefore vanish without an error and send the
+    provider page's Get help button back to Music Assistant's support repository.
+    """
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    parsed = real_models.provider.ProviderManifest.from_dict(manifest)
+    assert parsed.documentation == manifest["documentation"]
+    assert parsed.support_url == manifest["support_url"]
 
 
 def test_content_type_has_the_members_the_provider_uses(real_models):

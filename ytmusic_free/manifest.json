@@ -6,6 +6,7 @@
   "description": "Stream YouTube Music without a premium subscription. Uses yt-dlp for audio extraction. Optional browser cookie auth unlocks library sync and recommendations.",
   "codeowners": ["sproft"],
   "documentation": "https://github.com/sproft/ytmusic-free-provider/blob/main/README.md",
+  "support_url": "https://github.com/sproft/ytmusic-free-provider/issues",
   "requirements": [
     "ytmusicapi>=1.7.0",
     "yt-dlp[default]>=2026.8.18.122307.dev0"
