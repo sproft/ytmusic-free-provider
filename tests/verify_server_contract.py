@@ -195,8 +195,9 @@ def check_ytmusicapi_contract() -> None:
     owner = next((c for c in ytmusicapi.YTMusic.__mro__ if "_send_get_request" in vars(c)), None)
     if owner is None or typing.is_protocol(owner):
         raise SystemExit(f"ytmusicapi {version} has no YTMusic._send_get_request() any more.")
+    send = vars(owner)["_send_get_request"]
     try:
-        inspect.signature(owner._send_get_request).bind(None, "https://s.youtube.com/api/stats")
+        inspect.signature(send).bind(None, "https://s.youtube.com/api/stats/playback")
     except TypeError as err:
         raise SystemExit(
             f"ytmusicapi {version}: YTMusic._send_get_request() no longer takes a URL "
