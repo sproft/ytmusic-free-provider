@@ -30,6 +30,8 @@ The Music Assistant maintainers have stated more than once that they do not want
 - Do not mention this provider when reporting an unrelated Music Assistant bug. If you hit a problem in Music Assistant itself, reproduce it with this provider removed before reporting it upstream.
 - Report anything about this provider here, on this repository's [issue tracker](https://github.com/sproft/ytmusic-free-provider/issues).
 
+On Music Assistant 2.11 and newer, the **Get help** button on this provider's settings page opens that issue tracker. Its **Known issues** button still searches Music Assistant's own support repository, which a provider cannot change, so look for known problems in this repository's [open issues](https://github.com/sproft/ytmusic-free-provider/issues) instead.
+
 Keeping these reports here respects the Music Assistant team's wishes and keeps them out of a project they have asked not to be involved with.
 
 **What gets installed.** Both install scripts fetch the newest published [release](https://github.com/sproft/ytmusic-free-provider/releases) by default, so an install is reproducible and a bug report can name a version. Pass `--ref main` to track branch head instead, or `--ref v1.2.3` to pin an older release. If no release has been published yet, or GitHub is unreachable, the scripts fall back to branch head and say so in their output.

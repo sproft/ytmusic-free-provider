@@ -69,6 +69,7 @@ def real_models():
             streamdetails = importlib.import_module(f"{_STUBBED_PACKAGE}.streamdetails")
             config_entries = importlib.import_module(f"{_STUBBED_PACKAGE}.config_entries")
             errors = importlib.import_module(f"{_STUBBED_PACKAGE}.errors")
+            provider = importlib.import_module(f"{_STUBBED_PACKAGE}.provider")
         except ImportError as err:
             message = f"{_STUBBED_PACKAGE} is not installed: {err}"
             if REQUIRE_REAL_MODELS:
@@ -91,6 +92,7 @@ def real_models():
             streamdetails=streamdetails,
             config_entries=config_entries,
             errors=errors,
+            provider=provider,
         )
     finally:
         for name in list(_installed_submodules()):

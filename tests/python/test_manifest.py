@@ -89,6 +89,20 @@ def test_manifest_documentation_url_present(manifest):
     assert manifest.get("documentation", "").startswith("https://")
 
 
+REPOSITORY_URL = "https://github.com/sproft/ytmusic-free-provider"
+
+
+def test_manifest_links_point_at_this_repository(manifest):
+    """The provider page in Music Assistant builds Documentation and Get help from these.
+
+    Without support_url, Get help opens a new issue in Music Assistant's own support
+    repository, whose maintainers have asked not to be involved with this provider.
+    The frontend only follows a support_url that starts with https://.
+    """
+    assert manifest["documentation"].startswith(f"{REPOSITORY_URL}/")
+    assert manifest["support_url"] == f"{REPOSITORY_URL}/issues"
+
+
 def test_manifest_declares_multi_instance(manifest):
     # Identity check, not truthiness: Music Assistant reads this straight into
     # ProviderManifest, and the string "true" would be just as truthy in a test
