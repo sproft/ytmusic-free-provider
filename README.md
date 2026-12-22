@@ -101,7 +101,19 @@ A daily job rebuilds `:edge`, `:beta` and `:nightly`, each one only when its ups
 
 The server runs as a Docker container (an HA add-on). The provider files must be copied **inside the container**. Placing them in `/config/` is not sufficient.
 
-### Quick install (recommended)
+### From the add-on store (recommended)
+
+This repository is also a Home Assistant add-on repository. Its **Provider Watcher** add-on installs the provider and keeps it installed across restarts, with no terminal needed:
+
+[![Open your Home Assistant instance and show the add add-on repository dialog with this repository pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fsproft%2Fytmusic-free-provider)
+
+1. Use the button above, or open **Settings → Add-ons → Add-on Store** (on newer versions **Settings → Apps → App store**), then the three-dot menu → **Repositories**, and add `https://github.com/sproft/ytmusic-free-provider`.
+2. Install **Provider Watcher**, turn **Protection mode** off on its Info tab, and start it.
+3. Continue with step 4 below to add the music source in the MA UI.
+
+Each version of the add-on installs the provider release with the same number, so updates arrive as ordinary add-on updates. Options, logs and moving from a locally installed watcher are covered in [WATCHER_ADDON.md](WATCHER_ADDON.md#install-from-the-add-on-store).
+
+### Quick install from a shell
 
 One-line install from a shell with **host Docker access**. On Home Assistant OS that means the **Advanced SSH & Web Terminal** community add-on with **Protection mode off** (the official Terminal & SSH add-on is sandboxed and cannot reach Docker, so the script aborts with a `the 'docker' command was not found` error explaining how to proceed). On a Supervised install, a normal root SSH session works:
 
@@ -121,7 +133,7 @@ Note the `sh -s --` separator, as with the watcher installer below; `curl ... | 
 
 > **Installing from a fork?** Both install scripts accept `--repo-owner OWNER` to download from your own fork instead of the default `sproft`. For example: `curl -fsSL .../install_provider.sh | sh -s -- --repo-owner youruser`.
 
-> **No Docker in your shell?** On Home Assistant OS the watcher add-on route does not need Docker in your terminal: run `install_watcher_addon.sh` (see below), then install and start the **Provider Watcher** local add-on with Protection mode off. It injects the provider for you and keeps it installed across restarts.
+> **No Docker in your shell?** Use [the add-on store](#from-the-add-on-store-recommended) instead: it needs no terminal at all, and its watcher injects the provider for you and keeps it installed across restarts.
 
 Then jump to step 4 below to add the music source in the MA UI, and see [WATCHER_ADDON.md](WATCHER_ADDON.md) (or the quick installer further down) to make the install survive HA restarts.
 
@@ -188,7 +200,7 @@ Each instance authenticates on its own and syncs only the account its own cookie
 
 ### Keeping the provider across HA restarts
 
-If you restart HA (not just MA), the container is recreated and the provider files are lost. The recommended fix is the **Provider Watcher** local add-on, which re-copies the provider whenever the MA container is recreated. One-line install from a host shell:
+If you restart HA (not just MA), the container is recreated and the provider files are lost. The **Provider Watcher** add-on re-copies the provider whenever the MA container is recreated. The recommended way to get it is [the add-on store](#from-the-add-on-store-recommended). It can also be installed as a local add-on from a host shell; use one or the other, never both, or every MA start installs the provider twice:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sproft/ytmusic-free-provider/main/scripts/install_watcher_addon.sh | sh
@@ -492,6 +504,7 @@ These are installed automatically by the provider on first run via the server's 
 
 Built and maintained by [@sproft](https://github.com/sproft), with features and fixes contributed by the community:
 
+- **[@NicholasBoulanger](https://github.com/NicholasBoulanger):** the idea of installing the Provider Watcher from a Home Assistant add-on repository, first built in [his fork](https://github.com/NicholasBoulanger/music-assistant-ytmusic).
 - **[@mawoka-myblock](https://github.com/mawoka-myblock):** noticing that every track was streaming at 48 kbps and fixing the format selector to rank audio by bitrate rather than by container, which also restored audio-only extraction on current yt-dlp ([#44](https://github.com/sproft/ytmusic-free-provider/pull/44)).
 - **[@jojo141185](https://github.com/jojo141185):** automated Docker image builds published to GHCR, so standalone Docker and Compose users can run the server with the provider baked in ([#33](https://github.com/sproft/ytmusic-free-provider/pull/33)).
 - **[@bygadd](https://github.com/bygadd):** opt-in auto-update for the Provider Watcher add-on, keeping the provider current from GitHub without a manual reinstall ([#32](https://github.com/sproft/ytmusic-free-provider/pull/32)).

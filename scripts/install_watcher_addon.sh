@@ -7,6 +7,12 @@
 # Usage:
 #   sh install_watcher_addon.sh [--force] [--repo-owner OWNER] [--ref REF] [--ma-id ID]
 #                               [--python-version VER] [--addons-dir DIR]
+#   sh scripts/install_watcher_addon.sh --repository-addon ma_provider_watcher --force
+#
+# The second form is for maintainers, run from a checkout: it writes the same
+# add-on as the package this repository offers in Home Assistant's add-on store
+# (repository.yaml), with nothing detected at install time. CI checks that the
+# committed ma_provider_watcher/ matches its output.
 #
 # See WATCHER_ADDON.md for the underlying manual procedure.
 
@@ -46,6 +52,9 @@ FORCE=0
 MA_ID=""
 PYTHON_VERSION=""
 ADDONS_DIR=""
+# Set by --repository-addon: write the add-on store package there instead of
+# installing a local add-on.
+REPOSITORY_ADDON=""
 
 log()  { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -117,6 +126,8 @@ Options:
   --ma-id ID                Music Assistant container ID (default: auto-detect)
   --python-version VER      MA Python version, e.g. python3.13 (default: auto-detect)
   --addons-dir DIR          Local add-ons directory (default: auto-detect HAOS vs. Supervised)
+  --repository-addon DIR    Maintainers: write the add-on store package to DIR instead,
+                            run from a checkout (see repository.yaml)
   --help, -h                Show this help
 EOF
 }
@@ -129,6 +140,7 @@ while [ $# -gt 0 ]; do
         --ma-id) shift; MA_ID="${1:-}" ;;
         --python-version) shift; PYTHON_VERSION="${1:-}" ;;
         --addons-dir) shift; ADDONS_DIR="${1:-}" ;;
+        --repository-addon) shift; REPOSITORY_ADDON="${1:-}" ;;
         --help|-h) usage; exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
     esac
@@ -139,21 +151,43 @@ done
 # generated run.sh) so they are copy-pasteable. Honors --repo-owner / --ref, and
 # shows the "sh -s --" pipe form: the documented install is "curl ... | sh",
 # where a bare "--flag" is parsed by sh itself and fails with "sh: bad option".
-SCRIPT_URL="https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/$REF/scripts/install_watcher_addon.sh"
+# Without --ref this is main, where the README's install command points: REF is
+# only resolved to a release further down, and an empty one made this URL 404.
+SCRIPT_URL="https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/${REF:-main}/scripts/install_watcher_addon.sh"
+
+# --- Add-on store package (--repository-addon) -------------------------------
+#
+# What a local install detects on the host (container, Python version) is left
+# to the watcher at runtime here, and the image downloads the provider release
+# whose number the add-on carries. The output therefore depends on the checkout
+# alone, which is what lets CI compare it with the committed package.
+if [ -n "$REPOSITORY_ADDON" ]; then
+    _checkout="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)" || _checkout=""
+    PROVIDER_VERSION="$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' \
+        "$_checkout/ytmusic_free/__init__.py" 2>/dev/null | head -n1)"
+    [ -n "$PROVIDER_VERSION" ] \
+        || die "--repository-addon reads the provider version from the checkout this script is in; run it as: sh scripts/install_watcher_addon.sh --repository-addon ma_provider_watcher --force"
+    ADDON_VERSION="$PROVIDER_VERSION"
+    REF="v$PROVIDER_VERSION"
+    TRACK_RELEASES=1
+    ADDONS_DIR="$(dirname "$REPOSITORY_ADDON")"
+fi
 
 # --- Preflight ---------------------------------------------------------------
 
-log "Preflight checks..."
-need curl
-need tar
-need mkdir
-need cp
-need rm
+if [ -z "$REPOSITORY_ADDON" ]; then
+    log "Preflight checks..."
+    need curl
+    need tar
+    need mkdir
+    need cp
+    need rm
 
-# --- Resolve the ref to install ----------------------------------------------
-#
-# After the preflight, because it needs curl.
-resolve_ref
+    # --- Resolve the ref to install ------------------------------------------
+    #
+    # After the preflight, because it needs curl.
+    resolve_ref
+fi
 
 # --- Detect add-ons directory -----------------------------------------------
 
@@ -202,8 +236,13 @@ else
 fi
 
 ADDON_DIR="$ADDONS_DIR/$ADDON_SLUG"
+[ -z "$REPOSITORY_ADDON" ] || ADDON_DIR="$REPOSITORY_ADDON"
 
 # --- Detect MA container & Python version (best effort) ---------------------
+#
+# Local installs only. The add-on store package has no host to look at when it
+# is generated, so both stay empty there and the watcher detects them at
+# runtime, which a local install now does first as well.
 
 # Kept byte-identical to install_provider.sh on purpose: both scripts target
 # the same container, and the two copies drifting is what made issue #22's
@@ -211,7 +250,7 @@ ADDON_DIR="$ADDONS_DIR/$ADDON_SLUG"
 # other. See the comment there for why both prefixes are matched. Issue #54.
 MA_NAME_RE='^(addon|app)_[0-9a-f]+_music_assistant(_beta|_nightly|_dev)?$'
 
-if [ -z "$MA_ID" ]; then
+if [ -z "$MA_ID" ] && [ -z "$REPOSITORY_ADDON" ]; then
     if command -v docker >/dev/null 2>&1; then
         MA_ID="$(docker ps --format '{{.Names}}' 2>/dev/null \
                  | grep -E "$MA_NAME_RE" \
@@ -240,7 +279,7 @@ if [ -z "$MA_ID" ]; then
     fi
 fi
 
-if [ -z "$PYTHON_VERSION" ]; then
+if [ -z "$PYTHON_VERSION" ] && [ -z "$REPOSITORY_ADDON" ]; then
     if command -v docker >/dev/null 2>&1 && [ -n "$MA_ID" ]; then
         PYTHON_VERSION="$(docker exec "$MA_ID" sh -c 'ls /app/venv/lib/ 2>/dev/null' \
                           | grep -E '^python3\.[0-9]+$' \
@@ -265,69 +304,95 @@ if [ -e "$ADDON_DIR" ]; then
             *) die "aborted by user (use --force to skip this prompt)" ;;
         esac
     fi
-    log "Removing existing $ADDON_DIR"
-    rm -rf "$ADDON_DIR"
+    if [ -n "$REPOSITORY_ADDON" ]; then
+        # The package also holds hand-written README.md, DOCS.md and
+        # CHANGELOG.md, so only the generated files below are replaced.
+        log "Updating $ADDON_DIR"
+    else
+        log "Removing existing $ADDON_DIR"
+        rm -rf "$ADDON_DIR"
+    fi
 fi
 
 # --- Download repo tarball --------------------------------------------------
+#
+# Local installs only: the add-on store package downloads its provider when
+# Home Assistant builds the image (see its Dockerfile below).
 
-TMPDIR="$(mktemp -d 2>/dev/null || mktemp -d -t maw)"
-trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+if [ -z "$REPOSITORY_ADDON" ]; then
+    TMPDIR="$(mktemp -d 2>/dev/null || mktemp -d -t maw)"
+    trap 'rm -rf "$TMPDIR"' EXIT INT TERM
 
-# Bare ref rather than refs/heads/$REF: this form resolves a branch, a tag and a
-# full commit sha identically. refs/heads/ 404s on every tag.
-TARBALL_URL="https://codeload.github.com/$REPO_OWNER/$REPO_NAME/tar.gz/$REF"
-log "Downloading $TARBALL_URL"
-curl -fsSL "$TARBALL_URL" -o "$TMPDIR/repo.tar.gz" \
-    || die "download failed (check --ref or your network)"
+    # Bare ref rather than refs/heads/$REF: this form resolves a branch, a tag
+    # and a full commit sha identically. refs/heads/ 404s on every tag.
+    TARBALL_URL="https://codeload.github.com/$REPO_OWNER/$REPO_NAME/tar.gz/$REF"
+    log "Downloading $TARBALL_URL"
+    curl -fsSL "$TARBALL_URL" -o "$TMPDIR/repo.tar.gz" \
+        || die "download failed (check --ref or your network)"
 
-log "Extracting..."
-tar -xzf "$TMPDIR/repo.tar.gz" -C "$TMPDIR" \
-    || die "extraction failed (corrupt archive?)"
+    log "Extracting..."
+    tar -xzf "$TMPDIR/repo.tar.gz" -C "$TMPDIR" \
+        || die "extraction failed (corrupt archive?)"
 
-# Discover the extracted directory rather than computing it. It is normally
-# "<repo>-<ref>", but GitHub strips a leading "v" from tag names, so v1.0.0
-# extracts to "<repo>-1.0.0" and the computed guess misses by one character.
-# Looking for the directory that actually holds the provider makes branch, tag
-# and commit behave the same.
-SRC_ROOT=""
-for _candidate in "$TMPDIR"/*/; do
-    if [ -d "$_candidate""ytmusic_free" ]; then
-        SRC_ROOT="${_candidate%/}"
-        break
+    # Discover the extracted directory rather than computing it. It is normally
+    # "<repo>-<ref>", but GitHub strips a leading "v" from tag names, so v1.0.0
+    # extracts to "<repo>-1.0.0" and the computed guess misses by one
+    # character. Looking for the directory that actually holds the provider
+    # makes branch, tag and commit behave the same.
+    SRC_ROOT=""
+    for _candidate in "$TMPDIR"/*/; do
+        if [ -d "$_candidate""ytmusic_free" ]; then
+            SRC_ROOT="${_candidate%/}"
+            break
+        fi
+    done
+    if [ -z "$SRC_ROOT" ] || [ ! -d "$SRC_ROOT/ytmusic_free" ]; then
+        die "ytmusic_free/ not found in the archive downloaded from $TARBALL_URL"
     fi
-done
-if [ -z "$SRC_ROOT" ] || [ ! -d "$SRC_ROOT/ytmusic_free" ]; then
-    die "ytmusic_free/ not found in the archive downloaded from $TARBALL_URL"
-fi
 
-# The number a bug report needs. The add-on carries its own version line (see
-# ADDON_VERSION_LINE above), so this is surfaced in the description instead.
-PROVIDER_VERSION="$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' \
-    "$SRC_ROOT/ytmusic_free/__init__.py" 2>/dev/null | head -n1)"
-[ -n "$PROVIDER_VERSION" ] || PROVIDER_VERSION="unknown"
-log "Bundling provider version $PROVIDER_VERSION"
+    # The number a bug report needs. The add-on carries its own version line
+    # (see ADDON_VERSION_LINE above), so this is surfaced in the description.
+    PROVIDER_VERSION="$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' \
+        "$SRC_ROOT/ytmusic_free/__init__.py" 2>/dev/null | head -n1)"
+    [ -n "$PROVIDER_VERSION" ] || PROVIDER_VERSION="unknown"
+    log "Bundling provider version $PROVIDER_VERSION"
+fi
 
 # --- Build the add-on directory ---------------------------------------------
 
 log "Creating $ADDON_DIR"
 mkdir -p "$ADDON_DIR"
-cp -R "$SRC_ROOT/ytmusic_free" "$ADDON_DIR/ytmusic_free"
+[ -n "$REPOSITORY_ADDON" ] || cp -R "$SRC_ROOT/ytmusic_free" "$ADDON_DIR/ytmusic_free"
 
 # Guard values that get interpolated into run.sh (unquoted heredoc) + TARBALL_URL
 # against shell metacharacters, so operator input can't inject code into the
 # root-run watcher. Conservative charset covers real owners/refs/ids/versions.
-for _pair in "repo-owner:$REPO_OWNER" "ref:$REF" "ma-id:$MA_ID" "python-version:$PYTHON_VERSION"; do
-    _val="${_pair#*:}"
-    case "$_val" in
-        ""|*[!A-Za-z0-9._/-]*) die "invalid --${_pair%%:*} value '$_val' (allowed: letters digits . _ / -)" ;;
+check_value() {
+    case "$2" in
+        ""|*[!A-Za-z0-9._/-]*) die "invalid --$1 value '$2' (allowed: letters digits . _ / -)" ;;
     esac
-done
+}
+check_value repo-owner "$REPO_OWNER"
+check_value ref "$REF"
+# Left empty in the add-on store package, where the watcher detects both.
+if [ -z "$REPOSITORY_ADDON" ]; then
+    check_value ma-id "$MA_ID"
+    check_value python-version "$PYTHON_VERSION"
+fi
+
+# The add-on store package carries the provider release it installs as its own
+# version, so Home Assistant offers every release as an add-on update. A local
+# install keeps its timestamped 2.x line (see ADDON_VERSION above).
+if [ -n "$REPOSITORY_ADDON" ]; then
+    ADDON_DESCRIPTION="Keeps the ytmusic_free provider installed in the media server across container restarts. Installs provider $PROVIDER_VERSION."
+else
+    ADDON_DESCRIPTION="Re-installs the ytmusic_free provider into the media server after every container restart. Bundles provider $PROVIDER_VERSION (from $REF)."
+fi
 
 log "Writing config.yaml"
 cat > "$ADDON_DIR/config.yaml" <<EOF
 name: "$ADDON_NAME"
-description: "Re-installs the ytmusic_free provider into the media server after every container restart. Bundles provider $PROVIDER_VERSION (from $REF)."
+description: "$ADDON_DESCRIPTION"
 version: "$ADDON_VERSION"
 slug: $ADDON_SLUG
 init: false
@@ -342,10 +407,18 @@ arch:
 options:
   auto_update: false
   update_interval_hours: 24
+  ma_container: auto
+  python_version: auto
 schema:
   auto_update: bool
   update_interval_hours: int(1,)
+  ma_container: str
+  python_version: str
 EOF
+if [ -n "$REPOSITORY_ADDON" ]; then
+    printf 'url: "https://github.com/%s/%s/blob/main/WATCHER_ADDON.md"\n' \
+        "$REPO_OWNER" "$REPO_NAME" >> "$ADDON_DIR/config.yaml"
+fi
 
 log "Writing translations/en.yaml"
 mkdir -p "$ADDON_DIR/translations"
@@ -355,16 +428,28 @@ configuration:
     name: Keep the ytmusic_free provider up to date
     description: >-
       Off by default. When enabled, periodically check GitHub for a newer
-      ytmusic_free provider and reinstall it (restarting the server) only
-      when the code actually changed. Note this downloads and runs branch-head
-      code inside the server unattended. This is NOT the add-on's own "Auto
-      update" control on the Info tab, which updates the watcher add-on itself;
-      this option updates the music provider inside the server.
+      ytmusic_free provider release and reinstall it (restarting the server)
+      only when the code actually changed. Note this downloads new provider
+      code and runs it inside the server unattended. This is separate from the
+      add-on's own "Auto update" switch on the Info tab, which updates the
+      watcher add-on itself.
   update_interval_hours:
     name: Check the provider for updates every (hours)
     description: >-
       How often to check GitHub for a newer provider, in hours. 24 = once a
       day, 168 = weekly, 1 = hourly. Minimum 1 hour.
+  ma_container:
+    name: Music Assistant container
+    description: >-
+      Leave at auto to find the Music Assistant add-on's container by its
+      name. Enter an exact container name only if the log says that no
+      container was found.
+  python_version:
+    name: Music Assistant Python version
+    description: >-
+      Leave at auto to look it up inside the Music Assistant container every
+      time the provider is installed. Enter a value such as python3.13 only if
+      the log says it could not be found.
 EOF
 
 log "Writing build.yaml"
@@ -378,7 +463,38 @@ build_from:
 EOF
 
 log "Writing Dockerfile"
-cat > "$ADDON_DIR/Dockerfile" <<'EOF'
+if [ -n "$REPOSITORY_ADDON" ]; then
+    # The release is fetched while Home Assistant builds the image, which it does
+    # on install and on every add-on update. The add-on's version is the
+    # release's number, so each update installs exactly that release.
+    cat > "$ADDON_DIR/Dockerfile" <<EOF
+ARG BUILD_FROM
+FROM \$BUILD_FROM
+
+RUN apk add --no-cache docker-cli bash curl tar jq
+
+# The provider release this add-on version installs: the add-on's version is
+# the release's number, and Home Assistant rebuilds the image on every update.
+RUN set -eu; \\
+    tmp="\$(mktemp -d)"; \\
+    curl -fsSL --connect-timeout 10 --max-time 120 \\
+        "https://codeload.github.com/$REPO_OWNER/$REPO_NAME/tar.gz/$REF" \\
+        -o "\$tmp/provider.tgz"; \\
+    tar -xzf "\$tmp/provider.tgz" -C "\$tmp"; \\
+    src="\$(find "\$tmp" -maxdepth 2 -type d -name ytmusic_free | head -n1)"; \\
+    test -f "\$src/__init__.py"; \\
+    mkdir -p /provider/ytmusic_free; \\
+    cp -a "\$src/." /provider/ytmusic_free/; \\
+    rm -rf "\$tmp"
+
+COPY watcher_lib.sh /watcher_lib.sh
+COPY run.sh /run.sh
+RUN chmod +x /run.sh && sed -i 's/\r//' /run.sh /watcher_lib.sh
+
+ENTRYPOINT ["/run.sh"]
+EOF
+else
+    cat > "$ADDON_DIR/Dockerfile" <<'EOF'
 ARG BUILD_FROM
 FROM $BUILD_FROM
 
@@ -392,6 +508,7 @@ RUN chmod +x /run.sh && sed -i 's/\r//' /run.sh /watcher_lib.sh
 
 ENTRYPOINT ["/run.sh"]
 EOF
+fi
 
 log "Writing watcher_lib.sh"
 # Sourceable helpers, unit-testable without docker/network. Quoted heredoc: no
@@ -401,19 +518,27 @@ cat > "$ADDON_DIR/watcher_lib.sh" <<'LIBEOF'
 #!/usr/bin/env bash
 # Helpers for the Provider Watcher. Source this, then call read_options.
 
-# read_options [options.json path] -> sets AUTO_UPDATE, UPDATE_INTERVAL_HOURS, UPDATE_INTERVAL.
+# read_options [options.json path] -> sets AUTO_UPDATE, UPDATE_INTERVAL_HOURS,
+# UPDATE_INTERVAL, MA_CONTAINER and MA_PYTHON_VERSION.
 # Boolean is parsed WITHOUT jq's `//` (which coerces an explicit false to the
 # default); auto-update is opt-in, so anything but an explicit true is false.
 read_options() {
     f="${1:-/data/options.json}"
     AUTO_UPDATE="false"; UPDATE_INTERVAL_HOURS=24
+    MA_CONTAINER="auto"; MA_PYTHON_VERSION="auto"
     if [ -r "$f" ]; then
         AUTO_UPDATE="$(jq -r 'if .auto_update == true then "true" else "false" end' "$f" 2>/dev/null || echo false)"
         UPDATE_INTERVAL_HOURS="$(jq -r 'if (.update_interval_hours|type)=="number" then (.update_interval_hours|floor) else 24 end' "$f" 2>/dev/null || echo 24)"
+        MA_CONTAINER="$(jq -r 'if (.ma_container|type)=="string" then .ma_container else "auto" end' "$f" 2>/dev/null || echo auto)"
+        MA_PYTHON_VERSION="$(jq -r 'if (.python_version|type)=="string" then .python_version else "auto" end' "$f" 2>/dev/null || echo auto)"
     fi
     case "$UPDATE_INTERVAL_HOURS" in ''|*[!0-9-]*) UPDATE_INTERVAL_HOURS=24 ;; esac   # non-integer -> default
     [ "$UPDATE_INTERVAL_HOURS" -lt 1 ] 2>/dev/null && UPDATE_INTERVAL_HOURS=1          # 0/negative -> 1
     UPDATE_INTERVAL=$((UPDATE_INTERVAL_HOURS * 3600))
+    # Both are typed into the Configuration tab and handed to docker, so
+    # anything other than a plain container name or python3.N means detection.
+    case "$MA_CONTAINER" in ''|*[!A-Za-z0-9_.-]*) MA_CONTAINER="auto" ;; esac
+    case "$MA_PYTHON_VERSION" in python3.[0-9]|python3.[0-9][0-9]) ;; *) MA_PYTHON_VERSION="auto" ;; esac
 }
 
 # Inject source: the auto-updated cache in /data when auto-update is ENABLED and a
@@ -481,15 +606,29 @@ fetch_latest() {
 }
 LIBEOF
 
-log "Writing run.sh (MA=$MA_ID, $PYTHON_VERSION)"
+# Re-run hints in run.sh point at the installer, which only applies to a local
+# install. The add-on store package is fixed from its Configuration tab.
+if [ -n "$REPOSITORY_ADDON" ]; then
+    INSTALLER_URL=""
+    log "Writing run.sh (container and Python version detected at runtime)"
+else
+    INSTALLER_URL="$SCRIPT_URL"
+    log "Writing run.sh (MA=$MA_ID, $PYTHON_VERSION)"
+fi
 cat > "$ADDON_DIR/run.sh" <<EOF
 #!/usr/bin/env bash
 
-MA="$MA_ID"
+# What the installer saw on the host. The container name is tried first and
+# looked up again by name when it is gone; the Python version is only used when
+# the container cannot be asked. Both are empty in the add-on store package.
+# The ma_container and python_version options on the Configuration tab win.
+MA_DEFAULT="$MA_ID"
+PYTHON_DEFAULT="$PYTHON_VERSION"
+# The installer to point re-run hints at; empty in the add-on store package.
+INSTALLER_URL="$INSTALLER_URL"
 BUNDLED="/provider/ytmusic_free"
 CACHE="/data/ytmusic_free"
 HASHFILE="/data/ytmusic_free.sha256"
-DST="/app/venv/lib/$PYTHON_VERSION/site-packages/music_assistant/providers"
 # Where auto-update pulls the provider from. Baked from the installer's
 # --repo-owner/--ref so a fork self-updates from its own source.
 REPO_OWNER="$REPO_OWNER"
@@ -509,14 +648,19 @@ BUNDLED_VERSION="$PROVIDER_VERSION"
 # baked in a container name that does not exist on this host (issue #11).
 MISSING_GRACE_SECONDS=60
 
-# Add-on options (Configuration tab): opt-in auto-update from GitHub. Parsing +
-# interval clamp live in a sourceable helper so they can be unit-tested.
+# Add-on options (Configuration tab): opt-in auto-update from GitHub, and the
+# container / Python version overrides. Parsing + validation live in a
+# sourceable helper so they can be unit-tested.
 . /watcher_lib.sh
 read_options
 
+# An empty name means "find it": resolve_ma looks the container up by name.
+MA="\$MA_DEFAULT"
+[ "\$MA_CONTAINER" = "auto" ] || MA="\$MA_CONTAINER"
+
 echo "[\$(date)] Provider Watcher starting..."
 echo "[\$(date)] Add-on $ADDON_VERSION, bundling provider \$BUNDLED_VERSION from $REF"
-echo "[\$(date)] Watching for container name: \$MA"
+echo "[\$(date)] Watching for container name: \${MA:-(found by name at runtime)}"
 
 if ! docker info > /dev/null 2>&1; then
     echo "[\$(date)] ERROR: No Docker socket (is Protection Mode off?)"
@@ -526,6 +670,18 @@ fi
 echo "[\$(date)] Docker OK"
 
 log() { echo "[\$(date)] \$*"; }
+
+# Two watchers each reinstall the provider and restart the server on every
+# container start. That happens after switching between the add-on store
+# package and a locally installed watcher without removing the other one.
+WATCHERS="\$(docker ps --format '{{.Names}}' 2>/dev/null \\
+             | grep -E '^(addon|app)_[0-9a-z]+_$ADDON_SLUG\$' || true)"
+if [ "\$(printf '%s\n' "\$WATCHERS" | grep -c .)" -gt 1 ]; then
+    log "WARNING: more than one Provider Watcher is running:"
+    printf '%s\n' "\$WATCHERS" | sed "s/^/[\$(date)]   /"
+    log "Stop and uninstall all but one of them, or each start of the server"
+    log "installs the provider and restarts it twice."
+fi
 
 # Re-resolve the container name at runtime rather than trusting what the
 # installer baked in. Supervisor renamed add-on containers from "addon_*" to
@@ -540,20 +696,48 @@ log() { echo "[\$(date)] \$*"; }
 MA_NAME_RE='$MA_NAME_RE'
 
 resolve_ma() {
-    if docker inspect "\$MA" >/dev/null 2>&1; then
+    if [ -n "\$MA" ] && docker inspect "\$MA" >/dev/null 2>&1; then
         return 0
     fi
     _found="\$(docker ps --format '{{.Names}}' 2>/dev/null \\
                | grep -E "\$MA_NAME_RE" | head -n1 || true)"
     if [ -n "\$_found" ] && [ "\$_found" != "\$MA" ]; then
-        log "Configured container '\$MA' is not present; using '\$_found' instead."
-        log "HINT: this usually means the add-on container was renamed. The"
-        log "      watcher has adapted, but re-running the installer will make"
-        log "      the change permanent."
+        if [ -n "\$MA" ]; then
+            log "Configured container '\$MA' is not present; using '\$_found' instead."
+            log "HINT: this usually means the add-on container was renamed. The"
+            log "      watcher has adapted; to make it permanent, set ma_container"
+            log "      on this add-on's Configuration tab."
+        else
+            log "Found the Music Assistant container: \$_found"
+        fi
         MA="\$_found"
         return 0
     fi
     return 1
+}
+
+# The running container's id, or nothing. Never asks docker about an empty
+# name, because an empty name filter matches every container on the host.
+ma_container_id() {
+    [ -n "\$MA" ] || return 0
+    docker ps -q --no-trunc --filter name="\$MA" 2>/dev/null
+}
+
+# The Python version the server runs, read from inside the container each time
+# the provider is installed: the server image moves to newer Pythons (3.13 to
+# 3.14 so far), and a version fixed at install time then copies the provider
+# where nothing loads it. The Configuration tab's python_version wins, and the
+# installer's detection is the fallback.
+ma_python() {
+    if [ "\$MA_PYTHON_VERSION" != "auto" ]; then
+        printf '%s' "\$MA_PYTHON_VERSION"
+        return 0
+    fi
+    _py="\$(docker exec "\$MA" sh -c 'ls /app/venv/lib/ 2>/dev/null' \\
+            | grep -E '^python3\\.[0-9]+\$' | head -n1 || true)"
+    [ -n "\$_py" ] || _py="\$PYTHON_DEFAULT"
+    [ -n "\$_py" ] || return 1
+    printf '%s' "\$_py"
 }
 
 # provider_src() and fetch_latest() come from /watcher_lib.sh (sourced above).
@@ -562,11 +746,16 @@ install_provider() {
     src="\$(provider_src)"
     echo "[\$(date)] Installing ytmusic_free provider from \$src ..."
     sleep 3
+    if ! py="\$(ma_python)"; then
+        echo "[\$(date)] ERROR: could not tell which Python '\$MA' runs. Set python_version on this add-on's Configuration tab (for example python3.13), then restart the add-on."
+        return 1
+    fi
+    DST="/app/venv/lib/\$py/site-packages/music_assistant/providers"
     # Clear any stale in-place copy so docker cp is a clean replace, not a merge:
     # files deleted upstream would otherwise linger across periodic auto-updates
     # (docker restart keeps the container filesystem). Mirrors install_provider.sh.
     docker exec "\$MA" rm -rf "\$DST/ytmusic_free" 2>/dev/null || true
-    docker cp "\$src" "\$MA:\$DST/" && echo "[\$(date)] Copied OK" || { echo "[\$(date)] ERROR: cp failed"; return 1; }
+    docker cp "\$src" "\$MA:\$DST/" && echo "[\$(date)] Copied OK (\$py)" || { echo "[\$(date)] ERROR: cp failed"; return 1; }
     docker restart "\$MA" && echo "[\$(date)] MA restarted" || echo "[\$(date)] ERROR: restart failed"
 }
 
@@ -575,12 +764,15 @@ warn_if_ma_misconfigured() {
     # user enough information to fix it. Always check at least one known
     # candidate so the diagnostic surfaces even when nothing matches \$MA.
     found="\$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E 'music' || true)"
-    echo "[\$(date)] ERROR: no container matched name '\$MA' after \${MISSING_GRACE_SECONDS}s."
+    echo "[\$(date)] ERROR: no container matched name '\${MA:-music_assistant}' after \${MISSING_GRACE_SECONDS}s."
     if [ -n "\$found" ]; then
         echo "[\$(date)] HINT: containers with 'music' in the name on this host:"
         printf '%s\n' "\$found" | sed "s/^/[\$(date)]   /"
-        echo "[\$(date)] HINT: re-run the installer with the right --ma-id, then restart this add-on:"
-        echo "[\$(date)]   curl -fsSL $SCRIPT_URL | sh -s -- --ma-id <name> --force"
+        echo "[\$(date)] HINT: set ma_container on this add-on's Configuration tab to the right name, then restart the add-on."
+        if [ -n "\$INSTALLER_URL" ]; then
+            echo "[\$(date)] HINT: or re-run the installer with the right --ma-id:"
+            echo "[\$(date)]   curl -fsSL \$INSTALLER_URL | sh -s -- --ma-id <name> --force"
+        fi
     else
         echo "[\$(date)] HINT: docker ps shows no container with 'music' in the name. Is the Music Assistant add-on installed and running?"
     fi
@@ -600,7 +792,7 @@ log "provider source: \$(provider_src)"
 # instead of silently doing nothing.
 resolve_ma || true
 
-LAST_ID=\$(docker ps -q --no-trunc --filter name="\$MA" 2>/dev/null)
+LAST_ID=\$(ma_container_id)
 if [ -n "\$LAST_ID" ]; then
     echo "[\$(date)] MA running (\${LAST_ID:0:12}), installing provider..."
     install_provider
@@ -615,7 +807,7 @@ LAST_UPDATE=\$(date +%s)
 [ -z "\$LAST_ID" ] && MISSING_SINCE=\$(date +%s)
 
 check_once() {
-    CUR_ID=\$(docker ps -q --no-trunc --filter name="\$MA" 2>/dev/null)
+    CUR_ID=\$(ma_container_id)
     if [ -n "\$CUR_ID" ] && [ "\$CUR_ID" != "\$LAST_ID" ]; then
         echo "[\$(date)] New MA container (\${CUR_ID:0:12}), reinstalling..."
         LAST_ID="\$CUR_ID"
@@ -649,7 +841,7 @@ check_once() {
                 # existed this line said "new provider version detected" when
                 # what it had actually seen was a changed sha256 (issue #68).
                 log "auto-update: provider \$FETCHED_VERSION is new here -> reinstalling"
-                CUR_ID=\$(docker ps -q --no-trunc --filter name="\$MA" 2>/dev/null)
+                CUR_ID=\$(ma_container_id)
                 if [ -n "\$CUR_ID" ]; then LAST_ID="\$CUR_ID"; install_provider; fi
             fi
         fi
@@ -683,6 +875,12 @@ EOF
 chmod +x "$ADDON_DIR/run.sh" 2>/dev/null || true
 
 # --- Done -------------------------------------------------------------------
+
+if [ -n "$REPOSITORY_ADDON" ]; then
+    log "Wrote the add-on store package for provider $PROVIDER_VERSION to $ADDON_DIR"
+    log "Commit it together with the version bump; CI fails while the two disagree."
+    exit 0
+fi
 
 log "Install complete: $ADDON_DIR"
 cat <<EOF

@@ -1,0 +1,6 @@
+# Makes this repository a Home Assistant add-on repository, so the Provider
+# Watcher (ma_provider_watcher/) installs from the add-on store. See
+# WATCHER_ADDON.md.
+name: YouTube Music (Free) provider
+url: https://github.com/sproft/ytmusic-free-provider
+maintainer: sproft

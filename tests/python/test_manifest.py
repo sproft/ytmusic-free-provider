@@ -174,3 +174,38 @@ def test_the_release_helper_reads_the_same_version():
         [sys.executable, str(helper)], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == ytm.__version__
+
+
+# ---------------------------------------------------------------------------
+# Add-on store package (repository.yaml + ma_provider_watcher/)
+# ---------------------------------------------------------------------------
+
+STORE_ADDON = MANIFEST_PATH.parents[1] / "ma_provider_watcher"
+REGENERATE = "sh scripts/install_watcher_addon.sh --repository-addon ma_provider_watcher --force"
+
+
+def test_store_addon_version_is_the_provider_version():
+    """A version bump must regenerate the add-on store package as well.
+
+    Home Assistant offers an update when this version rises, and the add-on's
+    image installs the release of the same number. A bump without the package
+    would leave store installs on the previous release with nothing to update
+    to. tests/test_install_watcher_addon.sh checks every generated file.
+    """
+    import re
+
+    import ytmusic_free as ytm
+
+    config = (STORE_ADDON / "config.yaml").read_text(encoding="utf-8")
+    match = re.search(r'^version: "([^"]+)"$', config, re.MULTILINE)
+    assert match, "ma_provider_watcher/config.yaml has no version line"
+    assert match.group(1) == ytm.__version__, f"regenerate the package: {REGENERATE}"
+    dockerfile = (STORE_ADDON / "Dockerfile").read_text(encoding="utf-8")
+    assert f'/tar.gz/v{ytm.__version__}"' in dockerfile, f"regenerate the package: {REGENERATE}"
+
+
+def test_repository_yaml_points_at_this_repository(manifest):
+    """Home Assistant reads it to list the add-on store entry."""
+    text = (MANIFEST_PATH.parents[1] / "repository.yaml").read_text(encoding="utf-8")
+    assert "url: https://github.com/sproft/ytmusic-free-provider" in text
+    assert manifest["documentation"].startswith("https://github.com/sproft/ytmusic-free-provider/")

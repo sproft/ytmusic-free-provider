@@ -1,0 +1,27 @@
+configuration:
+  auto_update:
+    name: Keep the ytmusic_free provider up to date
+    description: >-
+      Off by default. When enabled, periodically check GitHub for a newer
+      ytmusic_free provider release and reinstall it (restarting the server)
+      only when the code actually changed. Note this downloads new provider
+      code and runs it inside the server unattended. This is separate from the
+      add-on's own "Auto update" switch on the Info tab, which updates the
+      watcher add-on itself.
+  update_interval_hours:
+    name: Check the provider for updates every (hours)
+    description: >-
+      How often to check GitHub for a newer provider, in hours. 24 = once a
+      day, 168 = weekly, 1 = hourly. Minimum 1 hour.
+  ma_container:
+    name: Music Assistant container
+    description: >-
+      Leave at auto to find the Music Assistant add-on's container by its
+      name. Enter an exact container name only if the log says that no
+      container was found.
+  python_version:
+    name: Music Assistant Python version
+    description: >-
+      Leave at auto to look it up inside the Music Assistant container every
+      time the provider is installed. Enter a value such as python3.13 only if
+      the log says it could not be found.
