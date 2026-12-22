@@ -221,6 +221,7 @@ See **[WATCHER_ADDON.md](WATCHER_ADDON.md)** for the manual procedure, troublesh
 Authentication is **not required** for search, browse, and playback. However, adding a browser cookie unlocks:
 
 - Library sync (liked songs, saved albums, playlists, subscribed artists)
+- Your own uploads (YouTube Music **Library → Uploads**): synced as tracks, collected in an **Uploaded Songs** playlist, and playable. Opt-in: turn on **Include my uploaded songs** in the provider settings. Playing an upload hands the cookie to yt-dlp in memory (catalog playback stays anonymous unless you turn on the bot-check fallback, see [Troubleshooting](#troubleshooting)), and works only for a personal account at account index 0, not a brand account
 - Personalized recommendations (home feed)
 - Library editing (add/remove items)
 
@@ -254,16 +255,20 @@ Your cookie is stored by the server itself, in the encrypted provider config it 
 | Add by pasting a YouTube / YTM link | ✅ | ✅ |
 | Trim a video with `@start-end` timestamps | ✅ | ✅ |
 | Stream audio | ✅ | ✅ |
-| Artist top tracks / albums | ✅ | ✅ |
+| Artist top tracks / discography (albums, singles and EPs) | ✅ | ✅ |
 | Similar tracks (song radio) | ✅ | ✅ |
 | Album / playlist tracks | ✅ | ✅ |
 | Library sync (songs, albums, playlists) | ❌ | ✅ |
 | Library artists (subscriptions + liked) | ❌ | ✅ |
+| Your uploads (sync, "Uploaded Songs" playlist, playback) | ❌ | ✅ |
 | Personalized recommendations | ❌ | ✅ |
 | Library editing (add/remove) | ❌ | ✅ |
+| Like / dislike track ratings (synced to YouTube Music) | ❌ | ✅ |
 | Multiple accounts side by side | ✅ | ✅ |
 | Podcasts: search, browse a show, play episodes | ✅ | ✅ |
 | Podcast library sync (subscribed shows) | ❌ | ✅ |
+
+> **Ratings.** Liking a track adds it to your YouTube Music liked songs. Music Assistant 2.11 and newer can also send a dislike. Clearing a heart sends nothing, because a liked song is a library song here and un-rating it would drop it from the library at the next sync; use "remove from library" to unlike. Older Music Assistant versions only pass a boolean, and their unfavorite action is such a clear, so it sends nothing too.
 
 > **Podcasts.** Search for a show, open it to see its most recent episodes, and play them. This works without an account, since YouTube answers all three anonymously. Episode length comes from YouTube; playback position is tracked by the server itself, because YouTube does not report one.
 >

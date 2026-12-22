@@ -4,7 +4,6 @@ import asyncio
 from http.cookiejar import CookieJar
 from types import SimpleNamespace
 from urllib.request import Request
-from unittest.mock import Mock
 
 import pytest
 import yt_dlp
@@ -54,14 +53,18 @@ def test_parser_shared_with_library_auth(provider):
 BOT_CHECK = "Sign in to confirm you're not a bot"
 
 
-def _configure(provider, **overrides):
-    values = {"auth_type": "cookie", "cookie_header": "__Secure-3PAPISID=synthetic",
-              "cookie_playback_fallback": True, "auth_user": 0, **overrides}
-    provider.config = Mock()
-    provider.config.get_value.side_effect = values.get
-    provider._authenticated = True
+def _configure(provider, *, fallback=True, cookie="__Secure-3PAPISID=synthetic",
+               authenticated=True):
+    """The state handle_async_init leaves for a working cookie with the fallback on.
+
+    Which accounts get the fallback is decided there, see
+    test_init_keeps_the_cookie_only_for_a_usable_bot_check_fallback.
+    """
+    provider._authenticated = authenticated
+    provider._cookie = cookie
+    provider._cookie_playback_fallback = fallback
+    provider._cookie_playback_until = 0.0
     provider._warned_stale_ytdlp = True
-    return values
 
 
 def _extractor(provider, outcomes, formats=None):
@@ -110,22 +113,16 @@ def test_bot_retry_and_fixed_one_hour_window(provider, monkeypatch):
                               "player_client": ["default", "-web_embedded"]}
 
 
-@pytest.mark.parametrize("overrides,verified", [
-    ({"cookie_playback_fallback": False}, True),
-    ({"cookie_playback_fallback": None}, True),
-    ({"auth_type": "none"}, True), ({"brand_account": "brand"}, True),
-    ({"auth_user": 1}, True), ({"auth_user": "2"}, True),
-    ({"cookie_header": ""}, True), ({}, False),
-])
-def test_ineligible_cookie_never_retries_bot_check(provider, overrides, verified):
-    _configure(provider, **overrides)
-    provider._authenticated = verified
+@pytest.mark.parametrize("state", [
+    {"fallback": False}, {"cookie": ""}, {"authenticated": False},
+], ids=["option-off", "no-cookie-held", "not-authenticated"])
+def test_ineligible_cookie_never_retries_bot_check(provider, state):
+    _configure(provider, **state)
     provider._cookie_playback_until = float("inf")
     observed = _extractor(provider, [BOT_CHECK])
     with pytest.raises(UnplayableMediaError, match="not a bot"):
         asyncio.run(provider._get_stream_format("synthetic01"))
     assert len(observed) == 1 and not observed[0][0]
-    assert provider._cookie_playback_until == 0
 
 
 @pytest.mark.parametrize("error", ["HTTP Error 403", "Video unavailable", "Sign in to confirm your age", "timed out"])
@@ -137,16 +134,24 @@ def test_other_errors_do_not_activate_cookie(provider, error):
     assert len(observed) == 1 and not observed[0][0]
 
 
-@pytest.mark.parametrize("cached", [False, True])
-@pytest.mark.parametrize("cookie", ["SID=invalid", "__Secure-3PAPISID=synthetic"])
-def test_cookie_problem_falls_back_to_anonymous(provider, cached, cookie):
-    _configure(provider, cookie_header=cookie)
-    if cached:
-        provider._cookie_playback_until = float("inf")
-    outcomes = ([] if cached else [BOT_CHECK]) + ([] if cookie == "SID=invalid" else ["cookie rejected"]) + [True]
-    observed = _extractor(provider, outcomes)
+def test_cookie_failing_inside_the_window_goes_back_to_anonymous(provider):
+    _configure(provider)
+    provider._cookie_playback_until = float("inf")
+    observed = _extractor(provider, ["cookie rejected", True])
     asyncio.run(provider._get_stream_format("synthetic01"))
-    assert not observed[-1][0] and provider._cookie_playback_until == 0
+    assert [bool(cookies) for cookies, _ in observed] == [True, False]
+    assert provider._cookie_playback_until == 0
+
+
+def test_failed_cookie_retry_raises_the_bot_check(provider):
+    """No third, anonymous extraction: it would meet the same bot check."""
+    _configure(provider)
+    observed = _extractor(provider, [BOT_CHECK, "cookie rejected"])
+    with pytest.raises(UnplayableMediaError, match="not a bot") as exc:
+        asyncio.run(provider._get_stream_format("synthetic01"))
+    assert "cookie rejected" not in str(exc.value)
+    assert [bool(cookies) for cookies, _ in observed] == [False, True]
+    assert provider._cookie_playback_until == 0
 
 
 @pytest.mark.parametrize("manual_selector", [False, True])
@@ -193,16 +198,3 @@ def test_empty_cookie_keeps_anonymous_behavior():
     ydl = SimpleNamespace(cookiejar=CookieJar())
     load_playback_cookies(ydl, "")
     assert len(ydl.cookiejar) == 0
-
-
-def test_invalid_config_fails_before_network(provider):
-    class NoNetworkExtractor:
-        cookiejar = CookieJar()
-
-        def extract_info(self, *args, **kwargs):
-            pytest.fail("Invalid cookie must fail before extraction")
-
-    with pytest.raises(ValueError, match="__Secure-3PAPISID"):
-        ydl = NoNetworkExtractor()
-        load_playback_cookies(ydl, "SID=secret")
-        ydl.extract_info("https://music.youtube.com/watch?v=synthetic01")
