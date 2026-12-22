@@ -270,6 +270,7 @@ Your cookie is stored by the server itself, in the encrypted provider config it 
 | Like / dislike track ratings (synced to YouTube Music) | ❌ | ✅ |
 | Cookie retry when YouTube's bot check blocks playback (opt-in) | ❌ | ✅ |
 | Multiple accounts side by side | ✅ | ✅ |
+| Metadata language and location ([details](#language-and-location)) | ✅ | ✅ |
 | Podcasts: search, browse a show, play episodes | ✅ | ✅ |
 | Podcast library sync (subscribed shows) | ❌ | ✅ |
 
@@ -280,6 +281,17 @@ Your cookie is stored by the server itself, in the encrypted provider config it 
 > With a cookie, the shows you subscribe to sync into your library alongside your music. The two auto-generated entries YouTube returns there, "New Episodes" and "Saved episodes", are skipped: they are not shows, and syncing them would leave two pseudo-subscriptions in your library that you cannot remove. Saved individual episodes are not synced, because the server's library has no place to put an episode outside its show.
 >
 > The subscribed-shows sync is the one part of this provider that has not been checked against a live account, because doing so needs credentials. If your subscriptions do not appear, or appear wrongly, please say so in [#52](https://github.com/sproft/ytmusic-free-provider/issues/52) with what you see.
+
+### Language and location
+
+YouTube Music answers in English unless told otherwise. Two provider settings change that, with or without a cookie:
+
+- **Metadata language** is the language YouTube Music answers in: track, album and artist names where YouTube has them in that language, shelf titles and the recommendation rows. It offers the 17 languages ytmusicapi supports.
+- **Location** takes a two-letter country code, such as `JP` or `US`, and tailors charts, recommendations and search to that country. Left empty, YouTube decides from the server's IP address.
+
+Changing either one clears this provider's cached lookups, so they come back in the new language right away.
+
+**Search.** The ytmusicapi that Music Assistant ships (1.12.3, as of Music Assistant 2.11.1) cannot read localized search results: in any language but English, every search by type comes back empty. When that happens the provider repeats the search in English, so search keeps working, with English names in its results, while browsing and recommendations stay in your language. ytmusicapi 1.12.4 fixes this for most languages, though Japanese playlist search still falls back to English there. Background: [#111](https://github.com/sproft/ytmusic-free-provider/issues/111).
 
 ### Finding plain YouTube videos
 
