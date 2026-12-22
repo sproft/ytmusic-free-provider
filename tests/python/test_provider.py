@@ -114,7 +114,7 @@ def test_build_auth_headers_rejects_cookie_with_no_extractable_sapisid(provider,
     # __Secure-3PAPISID present in the string but only as a substring,
     # never as its own `name=value` pair.
     _forbid_open(monkeypatch)
-    with pytest.raises(ValueError, match="SAPISID"):
+    with pytest.raises(ValueError, match="__Secure-3PAPISID"):
         provider._build_auth_headers("note=__Secure-3PAPISID-mention; SID=abc")
 
 
@@ -493,6 +493,33 @@ def test_init_keeps_history_reporting_off_without_a_working_cookie(monkeypatch):
 
     assert instance._authenticated is False
     assert instance._report_history is False
+
+
+@pytest.mark.parametrize(
+    ("instance_id", "extra", "enabled"),
+    [
+        ("inst_bot_personal", {}, True),
+        ("inst_bot_off", {ytm.CONF_COOKIE_PLAYBACK_FALLBACK: False}, False),
+        ("inst_bot_brand", {ytm.CONF_BRAND_ACCOUNT: "123456789012345678901"}, False),
+        ("inst_bot_index", {ytm.CONF_AUTH_USER: 1}, False),
+    ],
+    ids=["personal", "option-off", "brand-account", "account-index-1"],
+)
+def test_init_keeps_the_cookie_only_for_a_usable_bot_check_fallback(
+    monkeypatch, instance_id, extra, enabled
+):
+    """yt-dlp plays as the personal account at index 0, so only that one falls back."""
+    instance, _ = _setup_cookie_instance(
+        monkeypatch,
+        instance_id,
+        library=[{"videoId": "v1", "title": "x"}],
+        account_info={"accountName": "Real"},
+        extra_config={ytm.CONF_COOKIE_PLAYBACK_FALLBACK: True, **extra},
+    )
+
+    assert instance._authenticated is True
+    assert instance._cookie_playback_fallback is enabled
+    assert bool(instance._cookie) is enabled
 
 
 def test_prefer_quality_false_is_honored(monkeypatch):
@@ -1767,6 +1794,7 @@ def test_get_config_entries_returns_expected_keys():
     assert keys == [
         ytm.CONF_AUTH_TYPE,
         ytm.CONF_COOKIE,
+        ytm.CONF_COOKIE_PLAYBACK_FALLBACK,
         ytm.CONF_BRAND_ACCOUNT,
         ytm.CONF_AUTH_USER,
         ytm.CONF_SYNC_UPLOADS,
@@ -1817,7 +1845,7 @@ def test_instance_get_config_entries_needs_no_init(provider):
     config reads, and no async-init state."""
     provider._ytmusic = None
     entries = asyncio.run(provider.get_config_entries())
-    assert len(entries) == 10
+    assert len(entries) == 11
 
 
 # ---------------------------------------------------------------------------
@@ -5525,6 +5553,81 @@ def test_library_remove_track_error_returns_false(provider):
     )
     provider._ytmusic = mock
     assert asyncio.run(provider.library_remove("vid12345678", MediaType.TRACK)) is False
+
+
+# ---------------------------------------------------------------------------
+# set_favorite — like / dislike / clear synced to the YouTube Music rating
+# ---------------------------------------------------------------------------
+
+
+def test_favorite_tracks_edit_feature_declared():
+    assert ProviderFeature.FAVORITE_TRACKS_EDIT in ytm.AUTHENTICATED_FEATURES
+
+
+def test_set_favorite_true_likes_the_song(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, True))
+    mock.rate_song.assert_called_once_with("vid12345678", "LIKE")
+
+
+def test_set_favorite_none_leaves_the_rating_alone(provider):
+    """A cleared heart must not unlike: a liked song is a library song."""
+    mock = _make_authed_provider_with_rate_song(provider)
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, None))
+    mock.rate_song.assert_not_called()
+
+
+def test_set_favorite_false_dislikes_on_tristate_ma(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    provider.mass = types.SimpleNamespace(music=types.SimpleNamespace(favorites=object()))
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, False))
+    mock.rate_song.assert_called_once_with("vid12345678", "DISLIKE")
+
+
+def test_set_favorite_false_leaves_the_rating_alone_on_ma_without_dislike(provider):
+    """MA 2.10 passes False to mean unfavorite; it must not thumbs-down or unlike."""
+    mock = _make_authed_provider_with_rate_song(provider)
+    provider.mass = types.SimpleNamespace(music=types.SimpleNamespace())
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, False))
+    mock.rate_song.assert_not_called()
+
+
+def test_set_favorite_strips_trim_window(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    asyncio.run(provider.set_favorite("vid12345678@30-90", MediaType.TRACK, True))
+    mock.rate_song.assert_called_once_with("vid12345678", "LIKE")
+
+
+def test_set_favorite_ignores_unauthenticated(provider):
+    provider._authenticated = False
+    mock = MagicMock()
+    provider._ytmusic = mock
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, True))
+    mock.rate_song.assert_not_called()
+
+
+def test_set_favorite_ignores_non_tracks(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.ALBUM, True))
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.ARTIST, False))
+    mock.rate_song.assert_not_called()
+
+
+def test_set_favorite_ignores_uploaded_songs(provider):
+    mock = _make_authed_provider_with_rate_song(provider)
+    provider._uploads_by_video = {"vid12345678": object()}
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, True))
+    mock.rate_song.assert_not_called()
+
+
+def test_set_favorite_swallows_rate_errors(provider):
+    provider._authenticated = True
+    mock = MagicMock()
+    mock.rate_song = MagicMock(
+        side_effect=RuntimeError("Server returned HTTP 500: Internal Server Error.")
+    )
+    provider._ytmusic = mock
+    asyncio.run(provider.set_favorite("vid12345678", MediaType.TRACK, True))
 
 
 # ---------------------------------------------------------------------------
