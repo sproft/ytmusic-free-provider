@@ -452,6 +452,49 @@ def test_init_skips_the_probe_when_the_library_call_returns_items(monkeypatch):
     assert instance._ytmusic.get_account_info.call_count == 0
 
 
+def test_init_enables_history_reporting_for_a_personal_account(monkeypatch):
+    instance, _ = _setup_cookie_instance(
+        monkeypatch,
+        "inst_history",
+        library=[{"videoId": "v1", "title": "x"}],
+        account_info={"accountName": "Real"},
+        extra_config={ytm.CONF_REPORT_HISTORY: True},
+    )
+
+    assert instance._report_history is True
+
+
+def test_init_keeps_history_reporting_off_for_a_brand_account(monkeypatch):
+    """The stats pings cannot name a brand account, so its plays must not go out at all."""
+    instance, handler = _setup_cookie_instance(
+        monkeypatch,
+        "inst_history_brand",
+        library=[{"videoId": "v1", "title": "x"}],
+        account_info={"accountName": "Real"},
+        extra_config={
+            ytm.CONF_REPORT_HISTORY: True,
+            ytm.CONF_BRAND_ACCOUNT: "123456789012345678901",
+        },
+    )
+
+    assert instance._authenticated is True
+    assert instance._report_history is False
+    assert any("brand account" in message for message in handler.messages())
+
+
+def test_init_keeps_history_reporting_off_without_a_working_cookie(monkeypatch):
+    instance, _ = _setup_cookie_instance(
+        monkeypatch,
+        "inst_history_lapsed",
+        library=[],
+        account_info={},
+        extra_config={ytm.CONF_REPORT_HISTORY: True},
+    )
+
+    assert instance._authenticated is False
+    assert instance._report_history is False
+
+
 @pytest.mark.parametrize(
     ("instance_id", "extra", "enabled"),
     [
@@ -1755,6 +1798,7 @@ def test_get_config_entries_returns_expected_keys():
         ytm.CONF_BRAND_ACCOUNT,
         ytm.CONF_AUTH_USER,
         ytm.CONF_SYNC_UPLOADS,
+        ytm.CONF_REPORT_HISTORY,
         ytm.CONF_PREFER_AUDIO_QUALITY,
         ytm.CONF_LANGUAGE,
         ytm.CONF_LOCATION,
@@ -1803,7 +1847,7 @@ def test_instance_get_config_entries_needs_no_init(provider):
     config reads, and no async-init state."""
     provider._ytmusic = None
     entries = asyncio.run(provider.get_config_entries())
-    assert len(entries) == 12
+    assert len(entries) == 13
 
 
 # ---------------------------------------------------------------------------

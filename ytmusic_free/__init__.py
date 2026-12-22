@@ -33,12 +33,14 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption, ConfigValueType
 from music_assistant_models.enums import (
@@ -457,8 +459,23 @@ CONF_PREFER_AUDIO_QUALITY = "prefer_audio_quality"
 CONF_FILTER_AI_MUSIC = "filter_ai_music"
 CONF_AI_BLOCKLIST = "ai_blocklist"
 CONF_AI_BLOCKLIST_URL = "ai_blocklist_url"
+CONF_REPORT_HISTORY = "report_history"
 CONF_LANGUAGE = "language"
 CONF_LOCATION = "location"
+
+# Seconds a track has to play before it counts as listened; shorter plays are skips.
+HISTORY_MIN_SECONDS = 30
+
+# A playback without a report for this long is over; the next play of the track starts anew.
+HISTORY_PLAYBACK_STALE_AFTER = 1800
+
+# A step back to within this many seconds of the start is the track playing again
+# (Music Assistant's first report of a new pass comes at 30 s). Any other step back
+# is a seek, or another queue playing the same track, and continues the playback.
+HISTORY_REPLAY_WITHIN = 60
+
+# Characters of the client playback nonce (cpn), YouTube's id for one playback.
+CPN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 
 # The languages YouTube Music answers in, keyed by ytmusicapi's codes (its
 # SUPPORTED_LANGUAGES). English is ytmusicapi's default, and with it and no
@@ -949,6 +966,17 @@ class _CookieRejected(RuntimeError):
     """The cookie itself is unusable: malformed, or signed out."""
 
 
+@dataclass
+class _HistoryPlayback:
+    """A playback announced to YouTube that has not ended yet, see on_played."""
+
+    cpn: str
+    watchtime_url: str | None
+    # Media time in seconds up to which the listening has been reported.
+    position: int
+    reported_at: float
+
+
 def _auth_notice_reason(err: Exception) -> str:
     """Condense an auth error into one line that is safe inside a code span.
 
@@ -1352,6 +1380,22 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             "\"Use browser cookie when anonymous playback is blocked\" on.",
         ),
         ConfigEntry(
+            key=CONF_REPORT_HISTORY,
+            type=ConfigEntryType.BOOLEAN,
+            label="Add played tracks to my YouTube Music history",
+            default_value=False,
+            required=False,
+            depends_on=CONF_AUTH_TYPE,
+            depends_on_value=AUTH_TYPE_COOKIE,
+            description="Report every track played for at least 30 seconds to your YouTube "
+            "Music account, with the same playback reports its web player sends. The tracks "
+            "then show up in your history, which YouTube Music draws on for the home feed "
+            "this provider shows as recommendations. Counts everything played from this "
+            "provider, whoever plays it. Needs YouTube history to be on for the Google "
+            "account, and works only for a personal account, not a brand account. Off by "
+            "default.",
+        ),
+        ConfigEntry(
             key=CONF_PREFER_AUDIO_QUALITY,
             type=ConfigEntryType.BOOLEAN,
             label="Prefer highest audio quality",
@@ -1519,6 +1563,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
     # The class default is an immutable empty mapping, so it cannot be shared
     # mutable state; _fetch_uploads always assigns a fresh dict per instance.
     _uploads_by_video: Mapping[str, dict[str, Any]] = MappingProxyType({})
+    # The "Add played tracks to my YouTube Music history" option; on only once cookie auth works.
+    _report_history: bool = False
+    _history_warned: bool = False
+    # Annotations only: handle_async_init assigns fresh ones per instance.
+    _history_playbacks: dict[str, _HistoryPlayback]
+    # When this provider last streamed (or reported) each video, see on_played.
+    _history_streamed: dict[str, float]
+    _history_lock: asyncio.Lock
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the config entries for this provider instance.
@@ -1547,6 +1599,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
         self._uploads_by_video = {}
         self._cookie = ""
         self._cookie_playback_fallback = False
+        self._report_history = False
+        self._history_warned = False
+        self._history_playbacks = {}
+        self._history_streamed = {}
+        self._history_lock = asyncio.Lock()
         # Explicit None check: a plain `or True` would swallow a configured
         # False and pin every instance to the high-quality selector.
         prefer_quality = self.config.get_value(CONF_PREFER_AUDIO_QUALITY)
@@ -1629,6 +1686,15 @@ class YoutubeMusicFreeProvider(MusicProvider):
                                 "account index 0; a brand account or another index is "
                                 "set, so it is off"
                             )
+                    self._report_history = bool(self.config.get_value(CONF_REPORT_HISTORY))
+                    if self._report_history and brand_account:
+                        # The stats pings send no X-Goog-PageId, so they cannot name one.
+                        self._report_history = False
+                        self.logger.warning(
+                            "Add played tracks to my YouTube Music history is on, but it "
+                            "works only for a personal account and a brand account is "
+                            "set, so it is off"
+                        )
                     self._home_feed_account = (
                         f"{brand_account or ''}:{self._configured_auth_user()}"
                     )
@@ -3310,6 +3376,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
         self.logger.debug(
             "Resolved stream format '%s' for track %s", stream_format.get("format"), video_id
         )
+        if self._report_history:
+            # on_played starts a history playback only for a track streamed here.
+            self._history_streamed[video_id] = time.monotonic()
 
         # Sit out any pre-roll ad window first (issue #51). Ahead of the
         # expiration maths below, so the TTL we report is measured from the
@@ -4348,6 +4417,169 @@ class YoutubeMusicFreeProvider(MusicProvider):
             if author_id or name:
                 mappings.append(self._get_item_mapping(MediaType.ARTIST, author_id, name))
         return mappings
+
+    # ------------------------------------------------------------------
+    # YouTube Music history (opt-in)
+    # ------------------------------------------------------------------
+
+    async def on_played(
+        self,
+        media_type: MediaType,
+        prov_item_id: str,
+        fully_played: bool,
+        position: int,
+        media_item: MediaItemType | None = None,  # noqa: ARG002
+        is_playing: bool = False,
+    ) -> None:
+        """Report a played track to the account's YouTube Music history, if enabled.
+
+        Music Assistant calls this every 30 seconds while an item plays and when
+        it is paused, skipped or ends. Once a track has played HISTORY_MIN_SECONDS
+        (or to its end) a playback is started on YouTube, which adds it to the
+        history; later calls report the time listened since the previous one, as
+        YouTube's own player does. Only a track this provider streamed lately can
+        start a playback: a track marked played through the API also arrives here
+        as played to its end, without any playback. A step back to within
+        HISTORY_REPLAY_WITHIN of the start means the track is playing again; any
+        other step back continues the playback. Failures only log.
+        """
+        if not self._report_history or media_type != MediaType.TRACK:
+            return
+        played = max(int(position or 0), 0)
+        if not fully_played and not played and not is_playing:
+            # Marked unplayed in the UI, which is no playback.
+            return
+        video_id, trim_start, _ = _split_track_id(prov_item_id)
+        offset = trim_start or 0
+        media_time = offset + played
+        async with self._history_lock:
+            now = time.monotonic()
+            self._history_playbacks = {
+                key: playback
+                for key, playback in self._history_playbacks.items()
+                if now - playback.reported_at < HISTORY_PLAYBACK_STALE_AFTER
+            }
+            self._history_streamed = {
+                key: streamed_at
+                for key, streamed_at in self._history_streamed.items()
+                if now - streamed_at < HISTORY_PLAYBACK_STALE_AFTER
+            }
+            playback = self._history_playbacks.get(video_id)
+            if (
+                playback is not None
+                and media_time < playback.position
+                and played < HISTORY_REPLAY_WITHIN
+            ):
+                del self._history_playbacks[video_id]
+                playback = None
+            if playback is None:
+                if played < HISTORY_MIN_SECONDS and not fully_played:
+                    return
+                if video_id not in self._history_streamed:
+                    return
+                playback = await self._start_history_playback(video_id, offset)
+                if playback is None:
+                    return
+                self._history_playbacks[video_id] = playback
+            await self._report_watchtime(playback, media_time)
+            playback.reported_at = time.monotonic()
+            # Keeps the track current here, so a repeat that reuses its stream counts.
+            self._history_streamed[video_id] = playback.reported_at
+            if fully_played and not is_playing:
+                self._history_playbacks.pop(video_id, None)
+
+    async def _start_history_playback(
+        self, video_id: str, media_time: int
+    ) -> _HistoryPlayback | None:
+        """Announce a playback to YouTube, which adds the track to the history."""
+        client = self._ytmusic
+        if client is None:
+            return None
+        try:
+            song = await asyncio.to_thread(client.get_song, video_id)
+        except Exception as err:  # noqa: BLE001 - reporting must never disturb playback
+            self._warn_history_failure(f"the playback tracking of {video_id}", err)
+            return None
+        tracking = song.get("playbackTracking") if isinstance(song, dict) else None
+        if not isinstance(tracking, dict):
+            tracking = {}
+        playback_url = (tracking.get("videostatsPlaybackUrl") or {}).get("baseUrl")
+        if not playback_url:
+            reason = RuntimeError("YouTube returned no playback tracking")
+            self._warn_history_failure(f"the playback of {video_id}", reason)
+            return None
+        cpn = "".join(secrets.choice(CPN_ALPHABET) for _ in range(16))
+        if not await self._send_stats_ping(playback_url, {"cpn": cpn, "cmt": str(media_time)}):
+            return None
+        self.logger.debug("Added %s to the YouTube Music history", video_id)
+        return _HistoryPlayback(
+            cpn=cpn,
+            watchtime_url=(tracking.get("videostatsWatchtimeUrl") or {}).get("baseUrl"),
+            position=media_time,
+            reported_at=time.monotonic(),
+        )
+
+    async def _report_watchtime(self, playback: _HistoryPlayback, media_time: int) -> None:
+        """Report the time listened since the previous report of a playback."""
+        if media_time <= playback.position:
+            return
+        params = {
+            "cpn": playback.cpn,
+            "cmt": str(media_time),
+            "st": str(playback.position),
+            "et": str(media_time),
+        }
+        if playback.watchtime_url and not await self._send_stats_ping(
+            playback.watchtime_url, params
+        ):
+            return
+        playback.position = media_time
+
+    async def _send_stats_ping(self, url: str, params: dict[str, str]) -> bool:
+        """Send one playback report to a tracking address YouTube handed out."""
+        client = self._ytmusic
+        if client is None:
+            return False
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or not (parsed.hostname or "").endswith(".youtube.com"):
+            # The request carries the account cookie, so it only ever goes to YouTube.
+            reason = ValueError(f"not a YouTube address: {parsed.hostname}")
+            self._warn_history_failure("a playback report", reason)
+            return False
+        present = parse_qs(parsed.query, keep_blank_values=True)
+        # YouTube checks the values it put in the address, so only missing ones are added.
+        missing = {
+            key: value
+            for key, value in {"ver": "2", "c": "WEB_REMIX", **params}.items()
+            if key not in present
+        }
+        query = "&".join(part for part in (parsed.query, urlencode(missing)) if part)
+        try:
+            response = await asyncio.to_thread(
+                client._send_get_request, parsed._replace(query=query).geturl()
+            )
+        except Exception as err:  # noqa: BLE001 - reporting must never disturb playback
+            self._warn_history_failure("a playback report", err)
+            return False
+        status = getattr(response, "status_code", None)
+        if not isinstance(status, int) or not 200 <= status < 300:
+            self._warn_history_failure("a playback report", RuntimeError(f"HTTP {status}"))
+            return False
+        return True
+
+    def _warn_history_failure(self, what: str, err: Exception) -> None:
+        """Log a failed history report, as a warning only the first time per load."""
+        reason = _redact_cookie_values(str(err)) or type(err).__name__
+        if self._history_warned:
+            self.logger.debug("Could not report %s to YouTube: %s", what, reason)
+            return
+        self._history_warned = True
+        self.logger.warning(
+            "Could not report %s to the YouTube Music history (%s). Playback is not "
+            "affected; further failures are logged at debug level.",
+            what,
+            reason,
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers

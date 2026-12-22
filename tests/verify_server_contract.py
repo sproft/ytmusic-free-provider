@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import typing
 
 # Parameters of ``music_assistant.controllers.cache.use_cache`` that the provider
 # passes. It decorates twelve methods, every one of them as
@@ -59,6 +60,17 @@ REQUIRED_PROVIDER_HOOKS = {
     "get_recommendations": (),
     "get_recommendation_items": ("row_id",),
 }
+
+# Passed by name to on_played, which drives the history option; a rename would fail
+# every report inside a background task without a trace in the UI.
+ON_PLAYED_KWARGS = (
+    "media_type",
+    "prov_item_id",
+    "fully_played",
+    "position",
+    "media_item",
+    "is_playing",
+)
 
 # The base-class pattern that turns a declared feature into a hard failure:
 # ``if ProviderFeature.X in self.supported_features: raise NotImplementedError``.
@@ -100,6 +112,8 @@ def main() -> None:
     print(f"BYPASS_CACHE ok: {BYPASS_CACHE!r}")
 
     check_provider_hooks(provider)
+    check_on_played_contract(provider)
+    check_ytmusicapi_contract()
     check_auth_notice_contract()
     check_cache_contract()
     check_metadata_languages(provider)
@@ -151,6 +165,47 @@ def check_provider_hooks(provider) -> None:
             f"and does not override them: {', '.join(sorted(unhandled))}. See issue #96."
         )
     print(f"provider hooks ok: {', '.join(REQUIRED_PROVIDER_HOOKS)}")
+
+
+def check_on_played_contract(provider) -> None:
+    """Fail when on_played no longer takes the arguments the server passes by name."""
+    from music_assistant.models.music_provider import MusicProvider
+
+    kwargs = dict.fromkeys(ON_PLAYED_KWARGS)
+    for label, fn in (
+        ("base", MusicProvider.on_played),
+        ("provider", provider.YoutubeMusicFreeProvider.on_played),
+    ):
+        try:
+            inspect.signature(fn).bind(None, **kwargs)
+        except TypeError as err:
+            raise SystemExit(
+                f"{label} on_played() no longer takes {ON_PLAYED_KWARGS}: {err}"
+            ) from err
+    print("on_played signature ok")
+
+
+def check_ytmusicapi_contract() -> None:
+    """Fail when YTMusic._send_get_request no longer takes a URL as its only required argument.
+
+    The history pings call this private method; a change would fail them all with one warning.
+    """
+    import ytmusicapi
+
+    version = getattr(ytmusicapi, "__version__", "(unknown version)")
+    # The mixins' typing.Protocol declares an empty stub of it, which is not the method.
+    owner = next((c for c in ytmusicapi.YTMusic.__mro__ if "_send_get_request" in vars(c)), None)
+    if owner is None or typing.is_protocol(owner):
+        raise SystemExit(f"ytmusicapi {version} has no YTMusic._send_get_request() any more.")
+    send = vars(owner)["_send_get_request"]
+    try:
+        inspect.signature(send).bind(None, "https://s.youtube.com/api/stats/playback")
+    except TypeError as err:
+        raise SystemExit(
+            f"ytmusicapi {version}: YTMusic._send_get_request() no longer takes a URL "
+            f"as its only required argument: {err}"
+        ) from err
+    print(f"ytmusicapi {version} _send_get_request signature ok")
 
 
 def check_auth_notice_contract() -> None:

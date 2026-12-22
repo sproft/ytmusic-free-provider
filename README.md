@@ -225,6 +225,7 @@ Authentication is **not required** for search, browse, and playback. However, ad
 - Library sync (liked songs, saved albums, playlists, subscribed artists)
 - Your own uploads (YouTube Music **Library → Uploads**): synced as tracks, collected in an **Uploaded Songs** playlist, and playable. Opt-in: turn on **Include my uploaded songs** in the provider settings. Playing an upload hands the cookie to yt-dlp in memory (catalog playback stays anonymous unless you turn on the bot-check fallback, see [Troubleshooting](#troubleshooting)), and works only for a personal account at account index 0, not a brand account
 - Personalized recommendations (home feed)
+- Optionally, what you play fed back into your YouTube Music history, so those recommendations follow your listening (see [below](#letting-your-listening-shape-the-recommendations))
 - Library editing (add/remove items)
 - Liking and disliking tracks, synced to your YouTube Music ratings (see **Ratings** under [Supported features](#supported-features))
 - Optionally, a retry with your cookie when YouTube's bot check blocks anonymous playback (see [Troubleshooting](#troubleshooting))
@@ -249,6 +250,19 @@ The cookie must contain `__Secure-3PAPISID`, `SID`, `HSID`, and `SSID`. Cookies 
 
 Your cookie is stored by the server itself, in the encrypted provider config it keeps for every provider, so it survives restarts and provider updates. You never need to re-enter it after an upgrade. The provider keeps the auth headers in memory for as long as the instance runs and writes no copy of its own; earlier releases also dropped a plaintext copy at `/data/ytmusic_browser_auth.json`, which is now removed automatically.
 
+### Letting your listening shape the recommendations
+
+YouTube Music builds its home feed, and with it this provider's recommendation rows, from what the account listens to, alongside its likes and subscriptions. Playback through this provider never reaches that history, so an account used only here keeps getting much the same feed. Turn on **Add played tracks to my YouTube Music history** in the provider settings to change that:
+
+- A track counts once it has played for 30 seconds, or to its end when it is shorter. Anything shorter is a skip and is not reported.
+- The provider then reports the playback the way YouTube Music's web player does: it announces the play, which puts the track into your history, and reports the time listened about every 30 seconds until the track ends. A pause or a seek continues the same play; playing the track again from the start begins a new one.
+- Everything played from this provider counts, whoever plays it. If several people share the server, their music shapes this account's recommendations too.
+- YouTube history has to be on for the Google account (myactivity.google.com, YouTube History). While it is paused, YouTube does not save the plays.
+- Personal accounts only. With a brand account set the option stays off, because the reports cannot name a brand account.
+- The feed does not change at once: YouTube updates it on its own schedule, and the provider caches it for an hour.
+
+Adding a track to your library in Music Assistant already likes it on YouTube Music, which is a strong signal of its own.
+
 ---
 
 ## Supported features
@@ -266,6 +280,7 @@ Your cookie is stored by the server itself, in the encrypted provider config it 
 | Library artists (subscriptions + liked) | ❌ | ✅ |
 | Your uploads (sync, "Uploaded Songs" playlist, playback) | ❌ | ✅ |
 | Personalized recommendations | ❌ | ✅ |
+| Played tracks added to your YouTube Music history (opt-in) | ❌ | ✅ |
 | Library editing (add/remove) | ❌ | ✅ |
 | Like / dislike track ratings (synced to YouTube Music) | ❌ | ✅ |
 | Cookie retry when YouTube's bot check blocks playback (opt-in) | ❌ | ✅ |
