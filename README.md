@@ -12,7 +12,7 @@ An independent, community-built provider that adds free YouTube Music streaming 
 | `ytmusicapi` | Search, metadata, and library sync (optional auth) |
 | `yt-dlp` | Extract direct audio stream URLs and playlist tracks |
 
-Audio stream URLs are resolved without a login. Which of YouTube's internal clients does that resolving is left to yt-dlp's own defaults rather than pinned here, because the client that works anonymously keeps moving: the Android Music client this provider originally named has since been removed from yt-dlp entirely, and the Android and iOS clients now require a PO token, which an anonymous session cannot supply. yt-dlp tracks that target for us. This is the same general approach used by NewPipe and SimpMusic on Android.
+Audio stream URLs are resolved without a login, unless you opt in to one of the cookie settings described under [Authentication](#authentication-optional). Which of YouTube's internal clients does that resolving is left to yt-dlp's own defaults rather than pinned here, because the client that works anonymously keeps moving: the Android Music client this provider originally named has since been removed from yt-dlp entirely, and the Android and iOS clients now require a PO token, which an anonymous session cannot supply. yt-dlp tracks that target for us. This is the same general approach used by NewPipe and SimpMusic on Android.
 
 For playlists, `yt-dlp` is used as a fallback when `ytmusicapi` cannot parse the unauthenticated playlist response from YouTube, ensuring playlists work without a login.
 
@@ -224,6 +224,8 @@ Authentication is **not required** for search, browse, and playback. However, ad
 - Your own uploads (YouTube Music **Library → Uploads**): synced as tracks, collected in an **Uploaded Songs** playlist, and playable. Opt-in: turn on **Include my uploaded songs** in the provider settings. Playing an upload hands the cookie to yt-dlp in memory (catalog playback stays anonymous unless you turn on the bot-check fallback, see [Troubleshooting](#troubleshooting)), and works only for a personal account at account index 0, not a brand account
 - Personalized recommendations (home feed)
 - Library editing (add/remove items)
+- Liking and disliking tracks, synced to your YouTube Music ratings (see **Ratings** under [Supported features](#supported-features))
+- Optionally, a retry with your cookie when YouTube's bot check blocks anonymous playback (see [Troubleshooting](#troubleshooting))
 
 ### Setup
 
@@ -264,6 +266,7 @@ Your cookie is stored by the server itself, in the encrypted provider config it 
 | Personalized recommendations | ❌ | ✅ |
 | Library editing (add/remove) | ❌ | ✅ |
 | Like / dislike track ratings (synced to YouTube Music) | ❌ | ✅ |
+| Cookie retry when YouTube's bot check blocks playback (opt-in) | ❌ | ✅ |
 | Multiple accounts side by side | ✅ | ✅ |
 | Podcasts: search, browse a show, play episodes | ✅ | ✅ |
 | Podcast library sync (subscribed shows) | ❌ | ✅ |
@@ -343,11 +346,12 @@ playlist links.)
 - Check MA logs for import errors during startup.
 
 **Track fails to play / `UnplayableMediaError`**
-- yt-dlp may need updating: run `pip install -U yt-dlp` inside the MA container.
+- yt-dlp may need updating: run `pip install -U --pre "yt-dlp[default]"` inside the MA container, then restart the server so the running process picks up the new module.
 - Some tracks are region-locked or removed and cannot be streamed.
 
 **YouTube asks to confirm you are not a bot**
-- With **Browser cookie**, you can enable **Use browser cookie when anonymous playback is blocked**. It is off by default and only retries this specific bot check with a cookie verified at startup. A successful retry allows cookie playback for one hour; other failures do not activate it. Cookie failures return to anonymous playback.
+- The log shows `Sign in to confirm you're not a bot`. YouTube asks this when it has flagged the IP address the server connects from, and home connections get flagged too. It usually lifts on its own within a few hours, and reconnecting the router for a new public IP often clears it at once. Running `python -m yt_dlp -v -F "https://music.youtube.com/watch?v=VIDEOID"` inside the server container shows whether the whole IP is blocked.
+- Since 1.4.0, with **Browser cookie** you can enable **Use browser cookie when anonymous playback is blocked**. It is off by default and retries only this specific bot check, with the cookie verified at startup. After a successful retry, playback uses the cookie for one hour; other errors never activate it. If the retry with the cookie fails as well, the track fails with the original bot-check error, and a cookie that stops working during that hour sends playback back to anonymous.
 - This is only supported for a personal account with account index 0. Brand accounts and other account indices still play anonymously because yt-dlp cannot select those identities from these settings.
 - Using an authenticated account for unofficial playback can expose it to restrictions or suspension by YouTube. Enable the fallback only if you accept that account risk; it does not guarantee protection. Cookies stay in memory and are sent only to YouTube over HTTPS, not as a global media-CDN header.
 
@@ -387,7 +391,7 @@ playlist links.)
 
 **Playback fails with 403 on some tracks**
 - Fixed in current versions. YouTube puts a pre-roll ad in front of some tracks, and the stream URL it returns is not valid until that ad window has passed. The provider now waits it out before handing the URL to the server. Before the fix these tracks resolved fine and then failed at playback, logging `Skipping unplayable item`.
-- This needs yt-dlp 2025.12.8 or newer, which the manifest now requires. `pip` will not upgrade a requirement that is already satisfied, so an installation that first resolved before that floor keeps its old yt-dlp. Check with `python -c "import yt_dlp; print(yt_dlp.version.__version__)"` inside the server container and upgrade with `pip install --upgrade "yt-dlp[default]"` if it is older, then restart the server so the running process picks up the new module.
+- This needs yt-dlp 2025.12.8 or newer. The provider asks pip for a newer yt-dlp every time it starts, so an older copy is normally upgraded on its own, but the running server keeps the module it already imported until it restarts. Check with `python -c "import yt_dlp; print(yt_dlp.version.__version__)"` inside the server container. If it is older, upgrade with `pip install --upgrade "yt-dlp[default]"` and restart the server so the running process picks up the new module.
 - Releases between 2025.08.20 and 2025.11.12 report the ad window on every track whether or not there is an ad. The provider detects those and skips the wait, so it does not add a delay to every track. Background: [#51](https://github.com/sproft/ytmusic-free-provider/issues/51).
 
 **A track stops after about a minute and the next one starts**
