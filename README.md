@@ -3,46 +3,24 @@
 An independent, community-built provider that adds free YouTube Music streaming to the open-source [Music Assistant](https://github.com/music-assistant/server) media server, using the same technique as open-source players like [SimpMusic](https://github.com/maxrave-dev/SimpMusic).
 
 > [!IMPORTANT]
-> This project is not affiliated with, endorsed by, or supported by the Music Assistant project or the Open Home Foundation. See [Support and bug reports](#support-and-bug-reports) before asking anyone for help.
+> This project is not affiliated with, endorsed by, or supported by the Music Assistant project or the Open Home Foundation. Report problems with it on [this repository's issue tracker](https://github.com/sproft/ytmusic-free-provider/issues), never on Music Assistant's GitHub, Discord or forum. See [Support and bug reports](#support-and-bug-reports) before asking anyone for help.
 
-## How it works
-
-| Component | Role |
-|-----------|------|
-| `ytmusicapi` | Search, metadata, and library sync (optional auth) |
-| `yt-dlp` | Extract direct audio stream URLs and playlist tracks |
-
-Audio stream URLs are resolved without a login, unless you opt in to one of the cookie settings described under [Authentication](#authentication-optional). Which of YouTube's internal clients does that resolving is left to yt-dlp's own defaults rather than pinned here, because the client that works anonymously keeps moving: the Android Music client this provider originally named has since been removed from yt-dlp entirely, and the Android and iOS clients now require a PO token, which an anonymous session cannot supply. yt-dlp tracks that target for us. This is the same general approach used by NewPipe and SimpMusic on Android.
-
-For playlists, `yt-dlp` is used as a fallback when `ytmusicapi` cannot parse the unauthenticated playlist response from YouTube, ensuring playlists work without a login.
-
-> **Note:** This uses YouTube's internal (unofficial) API. It may break if Google changes their API. Premium-exclusive content (offline, high-res audio) is not accessible.
+> [!WARNING]
+> This uses YouTube's internal (unofficial) API. It may break if Google changes their API. Premium-exclusive content (offline, high-res audio) is not accessible. Using it is against YouTube's Terms of Service (see the [legal disclaimer](#legal-disclaimer--terms-of-use)).
 
 ---
 
-## Support and bug reports
+## Installation: Home Assistant OS
 
-This is an unofficial, independent provider. It is not affiliated with or supported by the Music Assistant project.
+[![Open your Home Assistant instance and show the add add-on repository dialog with this repository pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fsproft%2Fytmusic-free-provider)
 
-The Music Assistant maintainers have stated more than once that they do not want this provider and will not support it. Please respect that:
+This repository is also a Home Assistant add-on repository. Its **Provider Watcher** add-on installs the provider and keeps it installed across restarts, with no terminal needed:
 
-- Do not open issues, discussions, or support requests about this provider on the Music Assistant repositories, Discord, or forum.
-- Do not mention this provider when reporting an unrelated Music Assistant bug. If you hit a problem in Music Assistant itself, reproduce it with this provider removed before reporting it upstream.
-- Report anything about this provider here, on this repository's [issue tracker](https://github.com/sproft/ytmusic-free-provider/issues).
+1. Use the button above, or open **Settings → Add-ons → Add-on Store** (on newer versions **Settings → Apps → App store**), then the three-dot menu → **Repositories**, and add `https://github.com/sproft/ytmusic-free-provider`.
+2. Install **Provider Watcher**, turn **Protection mode** off on its Info tab, and start it.
+3. In Music Assistant, add **YouTube Music (Free)** under **Settings → Music sources → Add** ([details](#add-the-music-source-in-music-assistant)).
 
-On Music Assistant 2.11 and newer, the **Get help** button on this provider's settings page opens that issue tracker. Its **Known issues** button still searches Music Assistant's own support repository, which a provider cannot change, so look for known problems in this repository's [open issues](https://github.com/sproft/ytmusic-free-provider/issues) instead.
-
-Keeping these reports here respects the Music Assistant team's wishes and keeps them out of a project they have asked not to be involved with.
-
-**What gets installed.** Both install scripts fetch the newest published [release](https://github.com/sproft/ytmusic-free-provider/releases) by default, so an install is reproducible and a bug report can name a version. Pass `--ref main` to track branch head instead, or `--ref v1.2.3` to pin an older release. If no release has been published yet, or GitHub is unreachable, the scripts fall back to branch head and say so in their output.
-
-**Please include the version.** The provider logs it on every start, as the first line it writes:
-
-```
-YouTube Music (Free) provider version 1.0.0
-```
-
-Search the server log for `provider version` to find it. Without that line a report can only be answered with guesses about which build you have.
+Each version of the add-on installs the provider release with the same number, so updates arrive as ordinary add-on updates. Options, logs and moving from a locally installed watcher are covered in [WATCHER_ADDON.md](WATCHER_ADDON.md#install-from-the-add-on-store). To install without the add-on store, see [Installation: Home Assistant OS from a shell](#installation-home-assistant-os-from-a-shell).
 
 ---
 
@@ -97,23 +75,13 @@ A daily job rebuilds `:edge`, `:beta` and `:nightly`, each one only when its ups
 >
 > For reproducible deployments, pin to a `@sha256:` digest. It is the only pin that can never change. Companion tags are not reused by re-runs. `:<version>` is stable in normal use, but re-running a release's image build publishes a fresh image under the same tag, built on whatever base image is current at that moment.
 
-## Installation: Home Assistant OS
+---
+
+## Installation: Home Assistant OS from a shell
 
 The server runs as a Docker container (an HA add-on). The provider files must be copied **inside the container**. Placing them in `/config/` is not sufficient.
 
-### From the add-on store (recommended)
-
-This repository is also a Home Assistant add-on repository. Its **Provider Watcher** add-on installs the provider and keeps it installed across restarts, with no terminal needed:
-
-[![Open your Home Assistant instance and show the add add-on repository dialog with this repository pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fsproft%2Fytmusic-free-provider)
-
-1. Use the button above, or open **Settings → Add-ons → Add-on Store** (on newer versions **Settings → Apps → App store**), then the three-dot menu → **Repositories**, and add `https://github.com/sproft/ytmusic-free-provider`.
-2. Install **Provider Watcher**, turn **Protection mode** off on its Info tab, and start it.
-3. Continue with step 4 below to add the music source in the MA UI.
-
-Each version of the add-on installs the provider release with the same number, so updates arrive as ordinary add-on updates. Options, logs and moving from a locally installed watcher are covered in [WATCHER_ADDON.md](WATCHER_ADDON.md#install-from-the-add-on-store).
-
-### Quick install from a shell
+### Quick install
 
 One-line install from a shell with **host Docker access**. On Home Assistant OS that means the **Advanced SSH & Web Terminal** community add-on with **Protection mode off** (the official Terminal & SSH add-on is sandboxed and cannot reach Docker, so the script aborts with a `the 'docker' command was not found` error explaining how to proceed). On a Supervised install, a normal root SSH session works:
 
@@ -131,15 +99,17 @@ curl -fsSL https://raw.githubusercontent.com/sproft/ytmusic-free-provider/main/s
 
 Note the `sh -s --` separator, as with the watcher installer below; `curl ... | sh --force` makes the shell parse `--force` as its own option and fail.
 
+**What gets installed.** Both install scripts fetch the newest published [release](https://github.com/sproft/ytmusic-free-provider/releases) by default, so an install is reproducible and a bug report can name a version. Pass `--ref main` to track branch head instead, or `--ref v1.2.3` to pin an older release. If no release has been published yet, or GitHub is unreachable, the scripts fall back to branch head and say so in their output.
+
 > **Installing from a fork?** Both install scripts accept `--repo-owner OWNER` to download from your own fork instead of the default `sproft`. For example: `curl -fsSL .../install_provider.sh | sh -s -- --repo-owner youruser`.
 
-> **No Docker in your shell?** Use [the add-on store](#from-the-add-on-store-recommended) instead: it needs no terminal at all, and its watcher injects the provider for you and keeps it installed across restarts.
+> **No Docker in your shell?** Use [the add-on store](#installation-home-assistant-os) instead: it needs no terminal at all, and its watcher injects the provider for you and keeps it installed across restarts.
 
-Then jump to step 4 below to add the music source in the MA UI, and see [WATCHER_ADDON.md](WATCHER_ADDON.md) (or the quick installer further down) to make the install survive HA restarts.
+Then [add the music source](#add-the-music-source-in-music-assistant) in the MA UI, and set up the [Provider Watcher](#keeping-the-provider-across-ha-restarts) so the install survives HA restarts.
 
 ### Manual install
 
-### 1. Find your MA container name
+#### 1. Find your MA container name
 
 In an HAOS / Supervised setup the container is named `app_d5369777_music_assistant` on current Supervisor versions, and `addon_d5369777_music_assistant` on older ones. Supervisor renamed the prefix, so which one you have depends on your version. Find yours:
 
@@ -156,7 +126,7 @@ echo "$MA"
 
 If that prints nothing, the server is not running; start it and try again.
 
-### 2. Copy the provider into the container
+#### 2. Copy the provider into the container
 
 The provider lives in MA's Python `site-packages`, and the Python version moves over time (recent server builds use `python3.14`, older ones `python3.13`). Detect it instead of hard-coding the path:
 
@@ -168,7 +138,7 @@ docker cp /path/to/ytmusic_free \
 
 Replace `/path/to/ytmusic_free` with wherever you placed the folder (e.g. `/config/custom_components/mass/providers/ytmusic_free`). The one-line `install_provider.sh` runs this detection for you, so prefer it unless you are debugging.
 
-### 3. Restart the server
+#### 3. Restart the server
 
 ```bash
 docker restart "$MA"
@@ -176,31 +146,11 @@ docker restart "$MA"
 
 > **Important:** Restarting MA from the Home Assistant UI recreates the container from its image, wiping any files you copied in. Always use `docker restart` to preserve the provider files.
 
-### 4. Add the music source in MA
-
-Go to **Settings → Music sources → Add** in the MA UI. You should see **"YouTube Music (Free)"** listed there (it is a music source, so it does not appear under player providers). No credentials are required for basic playback.
-
-### Adding more than one account
-
-The provider is multi-instance, so you can add it several times and give each entry its own cookie, brand account ID, and audio quality setting. Repeat the step above once per account. The server labels the entries automatically once there is more than one, using the brand account ID where you set one, and you can rename any of them in its settings.
-
-Typical reasons to run more than one:
-
-| Setup | What each instance holds |
-|-------|--------------------------|
-| Personal plus brand account | The same cookie in both, with the **Brand account ID** field set on one of them |
-| Two people in one household | A separate cookie per Google account, captured in separate incognito windows |
-| Authenticated plus anonymous | One instance with your library, one without auth |
-
-Each instance authenticates on its own and syncs only the account its own cookie resolves to. The server then merges what they sync into its single library, tagging every item with the instance it came from.
-
-> **Capturing two cookies?** Use a separate incognito window per account. A browser signed in to several Google accounts at once sends one identical cookie for all of them, and the **Account index** field (the `X-Goog-AuthUser` header value) is then the only thing that tells them apart. Two separate incognito sessions avoid the problem entirely, since each has a single account at index 0.
-
-> **Upgrading from an earlier version?** Your existing entry keeps working and needs no changes. On first start after the upgrade, the provider deletes the old `/data/ytmusic_browser_auth.json` file that previous releases used to store your cookie in plaintext.
+Then [add the music source](#add-the-music-source-in-music-assistant) in the MA UI.
 
 ### Keeping the provider across HA restarts
 
-If you restart HA (not just MA), the container is recreated and the provider files are lost. The **Provider Watcher** add-on re-copies the provider whenever the MA container is recreated. The recommended way to get it is [the add-on store](#from-the-add-on-store-recommended). It can also be installed as a local add-on from a host shell; use one or the other, never both, or every MA start installs the provider twice:
+If you restart HA (not just MA), the container is recreated and the provider files are lost. The **Provider Watcher** add-on re-copies the provider whenever the MA container is recreated. The recommended way to get it is [the add-on store](#installation-home-assistant-os). It can also be installed as a local add-on from a host shell; use one or the other, never both, or every MA start installs the provider twice:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sproft/ytmusic-free-provider/main/scripts/install_watcher_addon.sh | sh
@@ -227,6 +177,12 @@ The watcher can also **keep the provider up to date automatically**. Enable the 
 See **[WATCHER_ADDON.md](WATCHER_ADDON.md)** for the manual procedure, troubleshooting, and the available installer flags.
 
 > **If the automatic installer doesn't work on your system,** follow the manual procedure in **[WATCHER_ADDON.md](WATCHER_ADDON.md)**, which covers HAOS and Supervised installs, and please [open an issue](https://github.com/sproft/ytmusic-free-provider/issues/new) so the installer can be fixed. Work from the [latest release](https://github.com/sproft/ytmusic-free-provider/releases/latest) rather than an older tag: `v0.1.0-beta.1` is still published for anyone already pinned to it, but it is from May 2026 and predates podcast support, the AI-music filter, the fix for `403 Forbidden` playback failures, and the guard that stops an expired cookie from emptying your library.
+
+---
+
+## Add the music source in Music Assistant
+
+Go to **Settings → Music sources → Add** in the MA UI. You should see **"YouTube Music (Free)"** listed there (it is a music source, so it does not appear under player providers). No credentials are required for basic playback. For more than one account, see [Adding more than one account](#adding-more-than-one-account).
 
 ---
 
@@ -261,6 +217,24 @@ Authentication is **not required** for search, browse, and playback. However, ad
 The cookie must contain `__Secure-3PAPISID`, `SID`, `HSID`, and `SSID`. Cookies are valid for approximately 2 years unless you log out.
 
 Your cookie is stored by the server itself, in the encrypted provider config it keeps for every provider, so it survives restarts and provider updates. You never need to re-enter it after an upgrade. The provider keeps the auth headers in memory for as long as the instance runs and writes no copy of its own; earlier releases also dropped a plaintext copy at `/data/ytmusic_browser_auth.json`, which is now removed automatically.
+
+### Adding more than one account
+
+The provider is multi-instance, so you can add it several times and give each entry its own cookie, brand account ID, and audio quality setting. Repeat [adding the music source](#add-the-music-source-in-music-assistant) once per account, then set up each entry as above. The server labels the entries automatically once there is more than one, using the brand account ID where you set one, and you can rename any of them in its settings.
+
+Typical reasons to run more than one:
+
+| Setup | What each instance holds |
+|-------|--------------------------|
+| Personal plus brand account | The same cookie in both, with the **Brand account ID** field set on one of them |
+| Two people in one household | A separate cookie per Google account, captured in separate incognito windows |
+| Authenticated plus anonymous | One instance with your library, one without auth |
+
+Each instance authenticates on its own and syncs only the account its own cookie resolves to. The server then merges what they sync into its single library, tagging every item with the instance it came from.
+
+> **Capturing two cookies?** Use a separate incognito window per account. A browser signed in to several Google accounts at once sends one identical cookie for all of them, and the **Account index** field (the `X-Goog-AuthUser` header value) is then the only thing that tells them apart. Two separate incognito sessions avoid the problem entirely, since each has a single account at index 0.
+
+> **Upgrading from an earlier version?** Your existing entry keeps working and needs no changes. On first start after the upgrade, the provider deletes the old `/data/ytmusic_browser_auth.json` file that previous releases used to store your cookie in plaintext.
 
 ### Letting your listening shape the recommendations
 
@@ -377,51 +351,8 @@ time. The trimmed length is reflected in the duration/progress bar, and a `[star
 label is shown so trimmed entries are easy to spot. (The spec is ignored for
 playlist links.)
 
----
+### Filtering out AI-generated music
 
-## Troubleshooting
-
-**Provider doesn't appear in MA**
-- Confirm the folder is named exactly `ytmusic_free` and contains both `__init__.py` and `manifest.json`.
-- Verify the files are inside the container, not just in `/config/`.
-- Check MA logs for import errors during startup.
-
-**Track fails to play / `UnplayableMediaError`**
-- yt-dlp may need updating: run `pip install -U --pre "yt-dlp[default]"` inside the MA container, then restart the server so the running process picks up the new module.
-- Some tracks are region-locked or removed and cannot be streamed.
-
-**YouTube asks to confirm you are not a bot**
-- The log shows `Sign in to confirm you're not a bot`. YouTube asks this when it has flagged the IP address the server connects from, and home connections get flagged too. It usually lifts on its own within a few hours, and reconnecting the router for a new public IP often clears it at once. Running `python -m yt_dlp -v -F "https://music.youtube.com/watch?v=VIDEOID"` inside the server container shows whether the whole IP is blocked.
-- Since 1.4.0, with **Browser cookie** you can enable **Use browser cookie when anonymous playback is blocked**. It is off by default and retries only this specific bot check, with the cookie verified at startup. After a successful retry, playback uses the cookie for one hour; other errors never activate it. If the retry with the cookie fails as well, the track fails with the original bot-check error, and a cookie that stops working during that hour sends playback back to anonymous.
-- This is only supported for a personal account with account index 0. Brand accounts and other account indices still play anonymously because yt-dlp cannot select those identities from these settings.
-- Using an authenticated account for unofficial playback can expose it to restrictions or suspension by YouTube. Enable the fallback only if you accept that account risk; it does not guarantee protection. Cookies stay in memory and are sent only to YouTube over HTTPS, not as a global media-CDN header.
-
-**Tracks skipped with `ytmusic is not available`**
-- Some third-party tools (for example [Beatify](https://github.com/mholzi/beatify)) hand the server links in the form `ytmusic://track/<id>`. The server routes a media link by its scheme prefix, and `ytmusic://` belongs to the official premium YouTube Music provider. When that provider is not installed, the queue drops the item and logs `Skipping ytmusic://track/<id>: ytmusic is not available`.
-- Rewrite the prefix to this provider's scheme, `ytmusic_free://track/<id>`, and the link resolves here. A track id is the raw YouTube video id and is identical on both providers, so the swap points at the same song. This is safe for `track/` links only. Album, artist, and playlist ids live in separate namespaces and will not map across.
-- A provider cannot claim another provider's scheme, since the server core owns that routing, so the lasting fix belongs in the tool that emits the link. Background and discussion: [#31](https://github.com/sproft/ytmusic-free-provider/issues/31).
-
-**Playlist shows "No playable items found"**
-- Ensure you are on the latest version of this provider (playlist support uses a yt-dlp fallback added after the initial release).
-- Very large playlists may take a few seconds to load as yt-dlp fetches the track list.
-- If the playlist still lists and opens in the UI but its URI ends at `playlist/` with nothing after it, YouTube's detail response carried no playlist id and earlier versions parsed that into an empty one. Which playlists that hits depends on the page layout YouTube serves, so a playlist can fail one day and work the next. 1.2.4 keeps the id the request was made with, and cached playlist lookups from older versions are refetched on first use, so no manual cache clear is needed.
-- If YouTube Music shows every entry of a playlist greyed out while the videos play on youtube.com, 1.2.4 reads the track list from YouTube's playlist page through yt-dlp instead, the same fallback that already fills in playlists YouTube Music returns incomplete. Background: [#103](https://github.com/sproft/ytmusic-free-provider/issues/103).
-
-**Album release years, and how often this provider calls YouTube**
-- Catalogue lookups (albums, artists, tracks, playlists) are cached: albums and tracks for 30 days, artists for 7, song radio for 1 day, playlists for 3 hours. Nothing about a released album changes, and the previous behaviour of re-fetching on every render was both slow and a good way to get rate-limited.
-- Tracks now carry their album's release year. A track from a playlist or a search only tells us its album's id and name, so the year comes from an album lookup, which is affordable only because of the cache above: in steady state it costs nothing, and a cold cache costs one request per album rather than one per track. Bounded to 40 albums per call, 4 at a time.
-- **Radio and mix tracks have no album at all** in YouTube's response, so they get no year. Nothing can be cached or looked up to change that.
-- The year is the year of the *album entry the track was surfaced under*, not of the recording. A 1998 song on a 2025 compilation reads as 2025. Requested in [#53](https://github.com/sproft/ytmusic-free-provider/issues/53).
-
-**Mixes look different every time I open them**
-- Fixed in current versions. Auto-generated playlists (My Supermix, Discover Mix, song radio) come from YouTube's watch endpoint, which builds a new list on every request: two consecutive calls for the same mix returned 147 tracks each with nothing in common. Nothing was cached, so the playlist you were looking at was regenerated on each render, and every render cost a request to YouTube.
-- The track list is now reused for three hours, so a mix stays put while you browse it. Playback is unaffected: The server asks for fresh tracks when it fills a queue, which bypasses the cache, so a dynamic playlist still gives you new music when you play it rather than when you look at it. Background: [#56](https://github.com/sproft/ytmusic-free-provider/issues/56).
-
-**Audio quality is low**
-- Enable "Prefer highest audio quality" in the provider settings (on by default).
-- With it enabled you normally get Opus in a WebM container at roughly 130 to 160 kbps. Disabling it restricts playback to AAC, usually around 128 kbps, for players that cannot handle Opus. Some accounts and regions are offered nothing better than a 48 kbps AAC stream.
-
-**Filtering out AI-generated music**
 - Turn on **Filter AI-generated music** in the provider settings, then give it something to work with. The toggle on its own filters nothing.
 - **Blocked artists** takes one entry per line, or several separated by semicolons. An entry is either an artist name or a YouTube channel id (`UC...`). Semicolons rather than commas on purpose: commas are common inside real artist names, and splitting on them would turn `Earth, Wind & Fire` into a rule that blocks everyone called Earth. Names match loosely, ignoring case and extra spacing; channel ids match exactly and are the better choice when two artists share a name. Lines starting with `#` are ignored.
 - **Blocklist URL** is optional and points at a list somebody else maintains, merged with your own entries. It accepts a JSON array of names or channel ids, a JSON object with an `artists` key, or plain text one entry per line. It refreshes in the background roughly twice a day, and if the URL is unreachable the previous list stays in effect rather than the filter quietly switching itself off.
@@ -429,6 +360,32 @@ playlist links.)
 - A track is dropped when any of its artists matches. Tracks whose artist could not be read are always kept, so a parsing gap never silently removes music.
 - The recommendation rows also carry albums, artists and playlists, and since 1.2.2 those are filtered too: an album when any of its artists matches, an artist card when that artist matches, and a playlist when its author matches, by channel id or by name in the same way as tracks (YouTube supplies the author's channel id on most community playlists). Playlists without an author, such as YouTube's own editorial lists and your personal mixes, are always kept. A row left with nothing is hidden. Background: [#96](https://github.com/sproft/ytmusic-free-provider/issues/96).
 - Detection itself is out of scope here: the provider filters against a list, it does not judge whether a track is AI-generated. For a provider-agnostic approach that analyses the queue, see the discussion in [#53](https://github.com/sproft/ytmusic-free-provider/issues/53).
+
+---
+
+## Troubleshooting
+
+### Installing
+
+**Provider doesn't appear in MA**
+- Confirm the folder is named exactly `ytmusic_free` and contains both `__init__.py` and `manifest.json`.
+- Verify the files are inside the container, not just in `/config/`.
+- Check MA logs for import errors during startup.
+
+**Install script fails with "MA container not found"**
+- Supervisor renamed add-on containers from `addon_*` to `app_*`. Current versions of the installer detect both, so update the script first by re-running the one-line install. If you are on an older copy, pass the name explicitly: `--ma-id app_d5369777_music_assistant`.
+- Find the real name with `docker ps --format '{{.Names}}' | grep music_assistant`.
+- If you installed the watcher add-on before this fix, it baked the old `addon_*` name into its `run.sh` and has been silently doing nothing since the rename: no error, because the name was right when it was written. Current versions re-detect at runtime and log that they have adapted, so re-running the watcher installer once is enough. Background: [#54](https://github.com/sproft/ytmusic-free-provider/issues/54).
+
+**Files disappear after restarting Home Assistant**
+- Only use `docker restart "$MA"` to restart MA (see "Find your MA container name" above).
+- Restarting HA from the UI recreates the container from scratch. See [WATCHER_ADDON.md](WATCHER_ADDON.md) to set up automatic re-copying.
+
+### Playback
+
+**Track fails to play / `UnplayableMediaError`**
+- yt-dlp may need updating: run `pip install -U --pre "yt-dlp[default]"` inside the MA container, then restart the server so the running process picks up the new module.
+- Some tracks are region-locked or removed and cannot be streamed.
 
 **Playback fails with 403 on some tracks**
 - Fixed in current versions. YouTube puts a pre-roll ad in front of some tracks, and the stream URL it returns is not valid until that ad window has passed. The provider now waits it out before handing the URL to the server. Before the fix these tracks resolved fine and then failed at playback, logging `Skipping unplayable item`.
@@ -440,17 +397,22 @@ playlist links.)
 - The provider now resolves a fresh URL when that happens and continues from the exact byte where the stream stopped. It first checks that the fresh URL serves the identical file, so playback carries on without a gap or a repeated passage.
 - If a track still stops early, the error ends with `on 5 urls in a row`, meaning five URLs in a row were capped. Please open an issue with that log line.
 
-**No YouTube Music rows on the home or Discover page, or `NotImplementedError` on MA 2.10 and newer**
-- Fixed in 1.2.2. Music Assistant 2.10 changed how a provider hands over its recommendations: it now asks for the list of rows first and then for each row's items separately, and the old single call is gone. Earlier releases of this provider only answered the old call, so on 2.10 and newer no rows appeared, the log showed a warning starting `Error while fetching recommendation rows from YouTube Music (Free)` that ended in an empty message, and opening **Browse → YouTube Music (Free) → recommendations** failed with error 999 (`NotImplementedError`). MA 2.9 keeps working as before.
-- The same release fixes the rows themselves on every server version. Playlists, mixes, albums and podcasts in the home feed were silently dropped, so usually only "Quick picks" came through. They now appear with their artwork.
-- Since 1.2.3 the provider reads about 20 shelves of the home feed, where 1.2.2 read 6. Logged-in accounts get shelves such as "Albums for you", "New releases" and "Mixed for you" well down the page, around the 12th to 14th, so with 6 they were usually missing.
-- Recommendations still need a working cookie. The feed is cached for an hour, so a new row can take that long to appear, and the cache is kept across restarts. Right after installing or updating to 1.2.3, or after changing the brand account or account index, the feed has to be fetched first, which takes a few seconds. On MA 2.10 and newer, if that takes longer than five seconds, the YouTube Music rows are skipped for that page load and appear on the next one. Background: [#96](https://github.com/sproft/ytmusic-free-provider/issues/96).
+**YouTube asks to confirm you are not a bot**
+- The log shows `Sign in to confirm you're not a bot`. YouTube asks this when it has flagged the IP address the server connects from, and home connections get flagged too. It usually lifts on its own within a few hours, and reconnecting the router for a new public IP often clears it at once. Running `python -m yt_dlp -v -F "https://music.youtube.com/watch?v=VIDEOID"` inside the server container shows whether the whole IP is blocked.
+- Since 1.4.0, with **Browser cookie** you can enable **Use browser cookie when anonymous playback is blocked**. It is off by default and retries only this specific bot check, with the cookie verified at startup. After a successful retry, playback uses the cookie for one hour; other errors never activate it. If the retry with the cookie fails as well, the track fails with the original bot-check error, and a cookie that stops working during that hour sends playback back to anonymous.
+- This is only supported for a personal account with account index 0. Brand accounts and other account indices still play anonymously because yt-dlp cannot select those identities from these settings.
+- Using an authenticated account for unofficial playback can expose it to restrictions or suspension by YouTube. Enable the fallback only if you accept that account risk; it does not guarantee protection. Cookies stay in memory and are sent only to YouTube over HTTPS, not as a global media-CDN header.
 
-**Podcasts never sync, and the log says the installed ytmusicapi has no `get_library_podcasts()`**
-- Upgrade ytmusicapi inside the server container with `pip install --upgrade ytmusicapi`, then **restart the server**. The restart is load-bearing: the old module is already imported in the running process, and neither the upgrade nor a provider reload replaces it. You have it right when the `get_library_podcasts failed` warning stops appearing and the podcast sync completes.
-- Check the installed version with `python -c "import ytmusicapi; print(ytmusicapi.__version__)"`. That command starts a fresh process, so it reports the new version the moment pip finishes while the provider is still running the old one. Treat it as confirmation that pip worked, not that the provider picked it up.
-- The cause is the same trap as the yt-dlp floor above. The provider asks pip for `ytmusicapi` without a version, and pip leaves a requirement alone once it is satisfied, so an installation that already had an older copy never reaches the 1.7.0 floor the manifest asks for.
-- Until it is upgraded that category fails its sync rather than reporting no subscriptions. That is deliberate: reporting an empty list would make the server unsubscribe you from every show. Background: [#64](https://github.com/sproft/ytmusic-free-provider/issues/64).
+**Audio quality is low**
+- Enable "Prefer highest audio quality" in the provider settings (on by default).
+- With it enabled you normally get Opus in a WebM container at roughly 130 to 160 kbps. Disabling it restricts playback to AAC, usually around 128 kbps, for players that cannot handle Opus. Some accounts and regions are offered nothing better than a 48 kbps AAC stream.
+
+**Tracks skipped with `ytmusic is not available`**
+- Some third-party tools (for example [Beatify](https://github.com/mholzi/beatify)) hand the server links in the form `ytmusic://track/<id>`. The server routes a media link by its scheme prefix, and `ytmusic://` belongs to the official premium YouTube Music provider. When that provider is not installed, the queue drops the item and logs `Skipping ytmusic://track/<id>: ytmusic is not available`.
+- Rewrite the prefix to this provider's scheme, `ytmusic_free://track/<id>`, and the link resolves here. A track id is the raw YouTube video id and is identical on both providers, so the swap points at the same song. This is safe for `track/` links only. Album, artist, and playlist ids live in separate namespaces and will not map across.
+- A provider cannot claim another provider's scheme, since the server core owns that routing, so the lasting fix belongs in the tool that emits the link. Background and discussion: [#31](https://github.com/sproft/ytmusic-free-provider/issues/31).
+
+### Sign-in and library
 
 **Cookie authentication failed**
 - On MA 2.10 and newer you will see it in the MA UI. When the cookie is rejected at startup, or the field is left empty with **Browser cookie** selected, the provider keeps running in anonymous mode and flags itself: **Settings → Music sources** shows it with an **Authentication required** badge, and its settings page explains what failed. Search and playback keep working in the meantime; library sync and recommendations do not. A cookie that stops working while the provider runs raises the same notice. Saving a working cookie reloads the provider and clears it. Background: [#92](https://github.com/sproft/ytmusic-free-provider/issues/92).
@@ -460,6 +422,11 @@ playlist links.)
 - The cookie must contain `__Secure-3PAPISID`, `SID`, `HSID`, and `SSID`.
 - If you use a brand account, enter the brand account ID (21-digit number from [myaccount.google.com/brandaccounts](https://myaccount.google.com/brandaccounts)).
 
+**Library is empty after auth**
+- Your YouTube Music library only shows content you've explicitly liked, saved, or subscribed to.
+- If your library is on a brand account, make sure the brand account ID is set.
+- Running several instances? Check that you authenticated the one you are looking at. Each entry holds its own cookie, and an entry left on **Authentication: None** syncs nothing.
+
 **My library keeps emptying, and re-applying the cookie fixes it**
 - Fixed in current versions. YouTube does not answer a lapsed session with an auth error: it answers HTTP 200 with a logged-out payload, which reads as an empty library. The server treats a completed sync as authoritative, so anything it held that the provider did not return this round is dropped from the library and unfavourited. An expired cookie therefore did not just stop refreshing your library, it deleted it.
 - Two things made this silent. The provider announced "library sync enabled" after a validation call that a dead cookie passes, and its guard against empty syncs only armed once a category had been seen populated *in the current process*, so any restart disarmed it.
@@ -468,27 +435,78 @@ playlist links.)
 - What that looks like: the affected sync shows as failed in the server UI with the reason attached, nothing is removed in the meantime, and the next scheduled run picks it up. **If a sync keeps failing, do not remove and re-add the provider.** That deletes the library outright, which is the thing this protects you from. A sync failing every time is telling you something real, usually an expired cookie or an ytmusicapi that needs upgrading. Background: [#64](https://github.com/sproft/ytmusic-free-provider/issues/64).
 - This does not extend how long a cookie lasts. That is Google's decision and nothing here can change it. It does mean an expired cookie costs you a warning in the log (plus an **Authentication required** notice on MA 2.10 and newer) rather than your favourites. Background: [#55](https://github.com/sproft/ytmusic-free-provider/issues/55).
 
-**Library is empty after auth**
-- Your YouTube Music library only shows content you've explicitly liked, saved, or subscribed to.
-- If your library is on a brand account, make sure the brand account ID is set.
-- Running several instances? Check that you authenticated the one you are looking at. Each entry holds its own cookie, and an entry left on **Authentication: None** syncs nothing.
-
 **Two instances show the same library**
 - The usual cause is capturing both cookies from one browser that has several Google accounts signed in. Google sends the **same** cookie for every account in that session, and only the `X-Goog-AuthUser` index says which account a request means, so recapturing the cookie "for the other account" changes nothing. Either capture each cookie in a separate incognito window signed in to one account only, or set the **Account index** field on the second instance to that account's `X-Goog-AuthUser` value (visible on any `youtubei/v1/...` request in DevTools).
 - If both entries point at the same personal account on purpose, set the **Brand account ID** on one of them to split them apart.
 
-**Install script fails with "MA container not found"**
-- Supervisor renamed add-on containers from `addon_*` to `app_*`. Current versions of the installer detect both, so update the script first by re-running the one-line install. If you are on an older copy, pass the name explicitly: `--ma-id app_d5369777_music_assistant`.
-- Find the real name with `docker ps --format '{{.Names}}' | grep music_assistant`.
-- If you installed the watcher add-on before this fix, it baked the old `addon_*` name into its `run.sh` and has been silently doing nothing since the rename: no error, because the name was right when it was written. Current versions re-detect at runtime and log that they have adapted, so re-running the watcher installer once is enough. Background: [#54](https://github.com/sproft/ytmusic-free-provider/issues/54).
+**Podcasts never sync, and the log says the installed ytmusicapi has no `get_library_podcasts()`**
+- Upgrade ytmusicapi inside the server container with `pip install --upgrade ytmusicapi`, then **restart the server**. The restart is load-bearing: the old module is already imported in the running process, and neither the upgrade nor a provider reload replaces it. You have it right when the `get_library_podcasts failed` warning stops appearing and the podcast sync completes.
+- Check the installed version with `python -c "import ytmusicapi; print(ytmusicapi.__version__)"`. That command starts a fresh process, so it reports the new version the moment pip finishes while the provider is still running the old one. Treat it as confirmation that pip worked, not that the provider picked it up.
+- The cause is the same trap as the yt-dlp floor above. The provider asks pip for `ytmusicapi` without a version, and pip leaves a requirement alone once it is satisfied, so an installation that already had an older copy never reaches the 1.7.0 floor the manifest asks for.
+- Until it is upgraded that category fails its sync rather than reporting no subscriptions. That is deliberate: reporting an empty list would make the server unsubscribe you from every show. Background: [#64](https://github.com/sproft/ytmusic-free-provider/issues/64).
 
-**Files disappear after restarting Home Assistant**
-- Only use `docker restart "$MA"` to restart MA (see "Find your MA container name" above).
-- Restarting HA from the UI recreates the container from scratch. See [WATCHER_ADDON.md](WATCHER_ADDON.md) to set up automatic re-copying.
+### Playlists and recommendations
+
+**Playlist shows "No playable items found"**
+- Ensure you are on the latest version of this provider (playlist support uses a yt-dlp fallback added after the initial release).
+- Very large playlists may take a few seconds to load as yt-dlp fetches the track list.
+- If the playlist still lists and opens in the UI but its URI ends at `playlist/` with nothing after it, YouTube's detail response carried no playlist id and earlier versions parsed that into an empty one. Which playlists that hits depends on the page layout YouTube serves, so a playlist can fail one day and work the next. 1.2.4 keeps the id the request was made with, and cached playlist lookups from older versions are refetched on first use, so no manual cache clear is needed.
+- If YouTube Music shows every entry of a playlist greyed out while the videos play on youtube.com, 1.2.4 reads the track list from YouTube's playlist page through yt-dlp instead, the same fallback that already fills in playlists YouTube Music returns incomplete. Background: [#103](https://github.com/sproft/ytmusic-free-provider/issues/103).
+
+**Mixes look different every time I open them**
+- Fixed in current versions. Auto-generated playlists (My Supermix, Discover Mix, song radio) come from YouTube's watch endpoint, which builds a new list on every request: two consecutive calls for the same mix returned 147 tracks each with nothing in common. Nothing was cached, so the playlist you were looking at was regenerated on each render, and every render cost a request to YouTube.
+- The track list is now reused for three hours, so a mix stays put while you browse it. Playback is unaffected: The server asks for fresh tracks when it fills a queue, which bypasses the cache, so a dynamic playlist still gives you new music when you play it rather than when you look at it. Background: [#56](https://github.com/sproft/ytmusic-free-provider/issues/56).
+
+**No YouTube Music rows on the home or Discover page, or `NotImplementedError` on MA 2.10 and newer**
+- Fixed in 1.2.2. Music Assistant 2.10 changed how a provider hands over its recommendations: it now asks for the list of rows first and then for each row's items separately, and the old single call is gone. Earlier releases of this provider only answered the old call, so on 2.10 and newer no rows appeared, the log showed a warning starting `Error while fetching recommendation rows from YouTube Music (Free)` that ended in an empty message, and opening **Browse → YouTube Music (Free) → recommendations** failed with error 999 (`NotImplementedError`). MA 2.9 keeps working as before.
+- The same release fixes the rows themselves on every server version. Playlists, mixes, albums and podcasts in the home feed were silently dropped, so usually only "Quick picks" came through. They now appear with their artwork.
+- Since 1.2.3 the provider reads about 20 shelves of the home feed, where 1.2.2 read 6. Logged-in accounts get shelves such as "Albums for you", "New releases" and "Mixed for you" well down the page, around the 12th to 14th, so with 6 they were usually missing.
+- Recommendations still need a working cookie. The feed is cached for an hour, so a new row can take that long to appear, and the cache is kept across restarts. Right after installing or updating to 1.2.3, or after changing the brand account or account index, the feed has to be fetched first, which takes a few seconds. On MA 2.10 and newer, if that takes longer than five seconds, the YouTube Music rows are skipped for that page load and appear on the next one. Background: [#96](https://github.com/sproft/ytmusic-free-provider/issues/96).
+
+**Album release years, and how often this provider calls YouTube**
+- Catalogue lookups (albums, artists, tracks, playlists) are cached: albums and tracks for 30 days, artists for 7, song radio for 1 day, playlists for 3 hours. Nothing about a released album changes, and the previous behaviour of re-fetching on every render was both slow and a good way to get rate-limited.
+- Tracks now carry their album's release year. A track from a playlist or a search only tells us its album's id and name, so the year comes from an album lookup, which is affordable only because of the cache above: in steady state it costs nothing, and a cold cache costs one request per album rather than one per track. Bounded to 40 albums per call, 4 at a time.
+- **Radio and mix tracks have no album at all** in YouTube's response, so they get no year. Nothing can be cached or looked up to change that.
+- The year is the year of the *album entry the track was surfaced under*, not of the recording. A 1998 song on a 2025 compilation reads as 2025. Requested in [#53](https://github.com/sproft/ytmusic-free-provider/issues/53).
 
 ---
 
-## Dependencies
+## Support and bug reports
+
+This is an unofficial, independent provider. It is not affiliated with or supported by the Music Assistant project.
+
+The Music Assistant maintainers have stated more than once that they do not want this provider and will not support it. Please respect that:
+
+- Do not open issues, discussions, or support requests about this provider on the Music Assistant repositories, Discord, or forum.
+- Do not mention this provider when reporting an unrelated Music Assistant bug. If you hit a problem in Music Assistant itself, reproduce it with this provider removed before reporting it upstream.
+- Report anything about this provider here, on this repository's [issue tracker](https://github.com/sproft/ytmusic-free-provider/issues).
+
+On Music Assistant 2.11 and newer, the **Get help** button on this provider's settings page opens that issue tracker. Its **Known issues** button still searches Music Assistant's own support repository, which a provider cannot change, so look for known problems in this repository's [open issues](https://github.com/sproft/ytmusic-free-provider/issues) instead.
+
+Keeping these reports here respects the Music Assistant team's wishes and keeps them out of a project they have asked not to be involved with.
+
+**Please include the version.** The provider logs it on every start, as the first line it writes:
+
+```
+YouTube Music (Free) provider version 1.0.0
+```
+
+Search the server log for `provider version` to find it. Without that line a report can only be answered with guesses about which build you have.
+
+---
+
+## How it works
+
+| Component | Role |
+|-----------|------|
+| `ytmusicapi` | Search, metadata, and library sync (optional auth) |
+| `yt-dlp` | Extract direct audio stream URLs and playlist tracks |
+
+Audio stream URLs are resolved without a login, unless you opt in to one of the cookie settings described under [Authentication](#authentication-optional). Which of YouTube's internal clients does that resolving is left to yt-dlp's own defaults rather than pinned here, because the client that works anonymously keeps moving: the Android Music client this provider originally named has since been removed from yt-dlp entirely, and the Android and iOS clients now require a PO token, which an anonymous session cannot supply. yt-dlp tracks that target for us. This is the same general approach used by NewPipe and SimpMusic on Android.
+
+For playlists, `yt-dlp` is used as a fallback when `ytmusicapi` cannot parse the unauthenticated playlist response from YouTube, ensuring playlists work without a login.
+
+### Dependencies
 
 These are installed automatically by the provider on first run via the server's `install_package` utility:
 
