@@ -114,7 +114,7 @@ def test_build_auth_headers_rejects_cookie_with_no_extractable_sapisid(provider,
     # __Secure-3PAPISID present in the string but only as a substring,
     # never as its own `name=value` pair.
     _forbid_open(monkeypatch)
-    with pytest.raises(ValueError, match="SAPISID"):
+    with pytest.raises(ValueError, match="__Secure-3PAPISID"):
         provider._build_auth_headers("note=__Secure-3PAPISID-mention; SID=abc")
 
 
@@ -450,6 +450,33 @@ def test_init_skips_the_probe_when_the_library_call_returns_items(monkeypatch):
 
     assert instance._authenticated is True
     assert instance._ytmusic.get_account_info.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("instance_id", "extra", "enabled"),
+    [
+        ("inst_bot_personal", {}, True),
+        ("inst_bot_off", {ytm.CONF_COOKIE_PLAYBACK_FALLBACK: False}, False),
+        ("inst_bot_brand", {ytm.CONF_BRAND_ACCOUNT: "123456789012345678901"}, False),
+        ("inst_bot_index", {ytm.CONF_AUTH_USER: 1}, False),
+    ],
+    ids=["personal", "option-off", "brand-account", "account-index-1"],
+)
+def test_init_keeps_the_cookie_only_for_a_usable_bot_check_fallback(
+    monkeypatch, instance_id, extra, enabled
+):
+    """yt-dlp plays as the personal account at index 0, so only that one falls back."""
+    instance, _ = _setup_cookie_instance(
+        monkeypatch,
+        instance_id,
+        library=[{"videoId": "v1", "title": "x"}],
+        account_info={"accountName": "Real"},
+        extra_config={ytm.CONF_COOKIE_PLAYBACK_FALLBACK: True, **extra},
+    )
+
+    assert instance._authenticated is True
+    assert instance._cookie_playback_fallback is enabled
+    assert bool(instance._cookie) is enabled
 
 
 def test_prefer_quality_false_is_honored(monkeypatch):
@@ -1724,6 +1751,7 @@ def test_get_config_entries_returns_expected_keys():
     assert keys == [
         ytm.CONF_AUTH_TYPE,
         ytm.CONF_COOKIE,
+        ytm.CONF_COOKIE_PLAYBACK_FALLBACK,
         ytm.CONF_BRAND_ACCOUNT,
         ytm.CONF_AUTH_USER,
         ytm.CONF_SYNC_UPLOADS,
@@ -1773,7 +1801,7 @@ def test_instance_get_config_entries_needs_no_init(provider):
     config reads, and no async-init state."""
     provider._ytmusic = None
     entries = asyncio.run(provider.get_config_entries())
-    assert len(entries) == 9
+    assert len(entries) == 10
 
 
 # ---------------------------------------------------------------------------

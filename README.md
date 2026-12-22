@@ -221,7 +221,7 @@ See **[WATCHER_ADDON.md](WATCHER_ADDON.md)** for the manual procedure, troublesh
 Authentication is **not required** for search, browse, and playback. However, adding a browser cookie unlocks:
 
 - Library sync (liked songs, saved albums, playlists, subscribed artists)
-- Your own uploads (YouTube Music **Library → Uploads**): synced as tracks, collected in an **Uploaded Songs** playlist, and playable. Opt-in: turn on **Include my uploaded songs** in the provider settings. Playing an upload hands the cookie to yt-dlp in memory (catalog playback stays anonymous), and works only for a personal account at account index 0, not a brand account
+- Your own uploads (YouTube Music **Library → Uploads**): synced as tracks, collected in an **Uploaded Songs** playlist, and playable. Opt-in: turn on **Include my uploaded songs** in the provider settings. Playing an upload hands the cookie to yt-dlp in memory (catalog playback stays anonymous unless you turn on the bot-check fallback, see [Troubleshooting](#troubleshooting)), and works only for a personal account at account index 0, not a brand account
 - Personalized recommendations (home feed)
 - Library editing (add/remove items)
 
@@ -345,6 +345,11 @@ playlist links.)
 **Track fails to play / `UnplayableMediaError`**
 - yt-dlp may need updating: run `pip install -U yt-dlp` inside the MA container.
 - Some tracks are region-locked or removed and cannot be streamed.
+
+**YouTube asks to confirm you are not a bot**
+- With **Browser cookie**, you can enable **Use browser cookie when anonymous playback is blocked**. It is off by default and only retries this specific bot check with a cookie verified at startup. A successful retry allows cookie playback for one hour; other failures do not activate it. Cookie failures return to anonymous playback.
+- This is only supported for a personal account with account index 0. Brand accounts and other account indices still play anonymously because yt-dlp cannot select those identities from these settings.
+- Using an authenticated account for unofficial playback can expose it to restrictions or suspension by YouTube. Enable the fallback only if you accept that account risk; it does not guarantee protection. Cookies stay in memory and are sent only to YouTube over HTTPS, not as a global media-CDN header.
 
 **Tracks skipped with `ytmusic is not available`**
 - Some third-party tools (for example [Beatify](https://github.com/mholzi/beatify)) hand the server links in the form `ytmusic://track/<id>`. The server routes a media link by its scheme prefix, and `ytmusic://` belongs to the official premium YouTube Music provider. When that provider is not installed, the queue drops the item and logs `Skipping ytmusic://track/<id>: ytmusic is not available`.

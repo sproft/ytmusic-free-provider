@@ -93,6 +93,7 @@ from .playback_cookies import (
     apply_signed_in_options,
     drop_premium_formats,
     load_playback_cookies,
+    parse_cookie_header,
 )
 
 if TYPE_CHECKING:
@@ -447,6 +448,8 @@ DURATION_WORDS_RE = re.compile(
 
 CONF_AUTH_TYPE = "auth_type"
 CONF_COOKIE = "cookie_header"
+CONF_COOKIE_PLAYBACK_FALLBACK = "cookie_playback_fallback"
+COOKIE_PLAYBACK_TTL = 3600
 CONF_BRAND_ACCOUNT = "brand_account"
 CONF_AUTH_USER = "auth_user"
 CONF_SYNC_UPLOADS = "sync_uploads"
@@ -1055,6 +1058,15 @@ def _is_private_video_error(err: Exception) -> bool:
     return "private video" in str(err).lower()
 
 
+def _is_bot_check_error(err: Exception) -> bool:
+    """Whether YouTube refused yt-dlp with "Sign in to confirm you're not a bot".
+
+    The apostrophe varies (straight or curly), so the two halves are matched.
+    """
+    message = str(err).lower()
+    return "sign in to confirm" in message and "not a bot" in message
+
+
 def _ytdlp_can_stream(version: str | None) -> bool:
     """Whether this yt-dlp's default clients survive the android_vr shutdown.
 
@@ -1242,6 +1254,18 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             "from any request. Must contain __Secure-3PAPISID.",
         ),
         ConfigEntry(
+            key=CONF_COOKIE_PLAYBACK_FALLBACK,
+            type=ConfigEntryType.BOOLEAN,
+            label="Use browser cookie when anonymous playback is blocked",
+            default_value=False,
+            required=False,
+            depends_on=CONF_AUTH_TYPE,
+            depends_on_value=AUTH_TYPE_COOKIE,
+            description="Retry with your verified cookie only when YouTube asks to confirm "
+            "you are not a bot, then use it for one hour. Personal account index 0 only. "
+            "Using your account for playback can expose it to YouTube restrictions.",
+        ),
+        ConfigEntry(
             key=CONF_BRAND_ACCOUNT,
             type=ConfigEntryType.STRING,
             label="Brand account ID (optional)",
@@ -1281,7 +1305,8 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             "stays in memory and is never written to disk. Works only for a personal "
             "account at account index 0: yt-dlp cannot select a brand account or "
             "another signed-in account, so with either of those set, uploads are not "
-            "listed. Off by default: catalog playback never uses the cookie.",
+            "listed. Off by default: catalog playback uses the cookie only with "
+            "\"Use browser cookie when anonymous playback is blocked\" on.",
         ),
         ConfigEntry(
             key=CONF_PREFER_AUDIO_QUALITY,
@@ -1374,6 +1399,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
     # does not garbage collect it mid-request.
     _ai_blocklist_task: object = None
     _authenticated: bool = False
+    _cookie_playback_until: float = 0.0
     # Cache key for the home feed: "<brand account>:<account index>", set once
     # cookie auth succeeds. Music Assistant keys cache entries per instance on
     # the method's arguments, so without it switching the brand account or the
@@ -1401,12 +1427,16 @@ class YoutubeMusicFreeProvider(MusicProvider):
     _library_seen_nonempty: dict[str, bool]
     # The validated Cookie header, kept in memory only. Private uploads are the
     # one thing yt-dlp cannot stream anonymously, so _get_stream_format hands it
-    # to yt-dlp for them (see load_playback_cookies). Empty when not
-    # authenticated, or when uploads are off or unplayable for this account.
+    # to yt-dlp for them (see load_playback_cookies), and for the opt-in
+    # bot-check fallback. Empty when not authenticated, or when both options are
+    # off or unplayable for this account.
     _cookie: str = ""
     # The "Include my uploaded songs" option. Opt-in: off, the provider neither
     # lists uploads nor ever hands the cookie to yt-dlp.
     _sync_uploads: bool = False
+    # The "Use browser cookie when anonymous playback is blocked" option, on only
+    # for a working cookie of a personal account at index 0 (see _get_stream_format).
+    _cookie_playback_fallback: bool = False
     # Upload payloads by videoId, refreshed whenever the uploads are listed. Lets
     # get_track and _get_stream_format recognise an upload without a request.
     # The class default is an immutable empty mapping, so it cannot be shared
@@ -1432,12 +1462,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
         # "whatever main was on the day I installed". Logged rather than read
         # from the manifest because Music Assistant drops the key. Issue #68.
         self.logger.info("YouTube Music (Free) provider version %s", __version__)
+        self._cookie_playback_until = 0.0
         logging.getLogger("yt_dlp").setLevel(logging.WARNING)
         await self._install_packages()
         await self._purge_legacy_auth_file()
         self._library_seen_nonempty = {}
         self._uploads_by_video = {}
         self._cookie = ""
+        self._cookie_playback_fallback = False
         # Explicit None check: a plain `or True` would swallow a configured
         # False and pin every instance to the high-quality selector.
         prefer_quality = self.config.get_value(CONF_PREFER_AUDIO_QUALITY)
@@ -1489,8 +1521,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
                             "an empty library rather than an auth error)"
                         )
                     self._authenticated = True
-                    # Kept only when uploads are enabled: it is needed solely to
-                    # stream them, so with the option off it is not held at all.
+                    # Kept only when uploads or the bot-check fallback are enabled:
+                    # it is needed solely for those, so with both off it is not held.
                     self._cookie = cookie if self._sync_uploads else ""
                     if self._cookie and not self._uploads_playable_account(brand_account):
                         # yt-dlp takes the identity from the watch page, so neither
@@ -1503,6 +1535,18 @@ class YoutubeMusicFreeProvider(MusicProvider):
                             "for a personal account at account index 0; a brand "
                             "account or another index is set, so uploads are off"
                         )
+                    if self.config.get_value(CONF_COOKIE_PLAYBACK_FALLBACK):
+                        # The fallback plays as the same identity, with the same limits.
+                        if self._uploads_playable_account(brand_account):
+                            self._cookie_playback_fallback = True
+                            self._cookie = cookie
+                        else:
+                            self.logger.warning(
+                                "Use browser cookie when anonymous playback is blocked "
+                                "is on, but it works only for a personal account at "
+                                "account index 0; a brand account or another index is "
+                                "set, so it is off"
+                            )
                     self._home_feed_account = (
                         f"{brand_account or ''}:{self._configured_auth_user()}"
                     )
@@ -1765,13 +1809,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
         """
         import hashlib
 
-        if "__Secure-3PAPISID" not in cookie:
-            raise ValueError("Cookie must contain __Secure-3PAPISID")
-        cookie_names = {
-            part.strip().split("=", 1)[0]
-            for part in cookie.split(";")
-            if "=" in part
-        }
+        cookies = parse_cookie_header(cookie)
+        cookie = "; ".join(f"{name}={value}" for name, value in cookies.items())
+        cookie_names = set(cookies)
         missing = [c for c in RECOMMENDED_AUTH_COOKIES if c not in cookie_names]
         if missing:
             self.logger.warning(
@@ -1782,15 +1822,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 ", ".join(missing),
             )
         # Extract SAPISID from cookie
-        sapisid = None
-        for part in cookie.split(";"):
-            part = part.strip()
-            if part.startswith("SAPISID="):
-                sapisid = part.split("=", 1)[1]
-                break
-            if part.startswith("__Secure-3PAPISID="):
-                sapisid = part.split("=", 1)[1]
-                break
+        sapisid = cookies.get("SAPISID") or cookies.get("__Secure-3PAPISID")
         if not sapisid:
             raise ValueError("Could not extract SAPISID from cookie")
         # Compute SAPISIDHASH — ytmusicapi needs this in the Authorization header
@@ -4332,8 +4364,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
     async def _get_stream_format(self, item_id: str) -> dict[str, Any]:
         """Extract the best audio stream URL via yt-dlp.
 
-        Catalog audio is always resolved anonymously. Only an upload, private to
-        the account, is resolved with the cookie (held in memory, never on disk).
+        Catalog audio is resolved anonymously. Only an upload, private to the
+        account, is resolved with the cookie (held in memory, never on disk), and
+        with the opt-in bot-check fallback, catalog audio YouTube refused as a bot.
         """
 
         prefer_quality = self._prefer_quality
@@ -4371,27 +4404,35 @@ class YoutubeMusicFreeProvider(MusicProvider):
             ydl_opts = {
                 "quiet": True,
                 "no_warnings": True,
-                # Deliberately no "player_client" pin. It is tempting to name the
-                # clients that work without an account, but no single list is valid
-                # across the yt-dlp range the manifest allows: android_vr does not
-                # exist in 2024.01, and android_music was removed by 2026.07, where
-                # the remaining android/ios clients are GVS PO-token gated and yield
-                # no usable anonymous formats at all. yt-dlp's own defaults track
-                # that moving target for us, so let them. See PR #44.
                 "extractor_args": {
                     "youtube": {
                         "skip": ["translated_subs", "dash"]
                     },
                 },
             }
+            # Anonymous playback deliberately has no "player_client" pin. It is
+            # tempting to name the clients that work without an account, but no
+            # single list is valid across the yt-dlp range the manifest allows:
+            # android_vr does not exist in 2024.01, and android_music was removed
+            # by 2026.07, where the remaining android/ios clients are GVS PO-token
+            # gated and yield no usable anonymous formats at all. yt-dlp's own
+            # defaults track that moving target for us, so let them. See PR #44.
+            #
             # Catalog audio stays anonymous: no account is put at risk for what
             # resolves without one. Only an upload, which is private to the
             # account, is resolved with the cookie, either because the uploads
             # listing named it or because the anonymous attempt was refused as
-            # private (an upload played before the first library sync).
-            # self._cookie is only held while the uploads option is on.
+            # private (an upload played before the first library sync). The one
+            # opt-in exception is the bot-check fallback: an anonymous attempt
+            # refused with "Sign in to confirm you're not a bot" is retried with the
+            # cookie, and once that works, catalog audio goes straight to the cookie
+            # for COOKIE_PLAYBACK_TTL. self._cookie is only held while uploads or
+            # the fallback are on.
             cookie = self._cookie if self._authenticated else ""
-            use_cookie = bool(cookie and video_id in self._uploads_by_video)
+            upload = bool(cookie and video_id in self._uploads_by_video)
+            bot_fallback = bool(cookie) and self._cookie_playback_fallback
+            cookie_window = bot_fallback and time.monotonic() < self._cookie_playback_until
+            use_cookie = upload or cookie_window
 
             def _run(with_cookie: bool) -> dict[str, Any] | None:
                 opts = copy.deepcopy(ydl_opts)
@@ -4405,19 +4446,42 @@ class YoutubeMusicFreeProvider(MusicProvider):
                             raise UnplayableMediaError(str(err)) from None
                     return ydl.extract_info(url, download=False)
 
-            retry_with_cookie = False
+            retry_with_cookie = bot_checked = False
+            refusal = ""
             try:
                 info = _run(use_cookie)
             except yt_dlp.utils.DownloadError as err:
-                if use_cookie or not (cookie and _is_private_video_error(err)):
-                    raise UnplayableMediaError(str(err)) from err
-                retry_with_cookie = True
+                if cookie_window and not upload:
+                    # A cookie that stops working ends the window early: this track
+                    # and the ones after it go back to anonymous playback.
+                    self._cookie_playback_until = 0.0
+                    self.logger.warning("Cookie playback failed; trying anonymous playback")
+                    use_cookie = False
+                    try:
+                        info = _run(False)
+                    except yt_dlp.utils.DownloadError as anon_err:
+                        raise UnplayableMediaError(str(anon_err)) from anon_err
+                else:
+                    bot_checked = bot_fallback and _is_bot_check_error(err)
+                    if use_cookie or not (
+                        cookie and (_is_private_video_error(err) or bot_checked)
+                    ):
+                        raise UnplayableMediaError(str(err)) from err
+                    retry_with_cookie = True
+                    refusal = str(err)
             if retry_with_cookie:
                 use_cookie = True
                 try:
                     info = _run(True)
                 except yt_dlp.utils.DownloadError as err:
+                    if bot_checked:
+                        # The anonymous refusal is the error to act on, and the
+                        # cookie attempt's own message stays out of the logs.
+                        self.logger.warning("Cookie retry after a bot check failed")
+                        raise UnplayableMediaError(refusal) from None
                     raise UnplayableMediaError(str(err)) from err
+                if bot_checked:
+                    self._cookie_playback_until = time.monotonic() + COOKIE_PLAYBACK_TTL
             if use_cookie and info and "formats" in info:
                 info["formats"] = drop_premium_formats(info["formats"])
                 if not info["formats"]:
