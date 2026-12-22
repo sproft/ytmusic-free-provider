@@ -353,6 +353,10 @@ AUTHENTICATED_FEATURES = {
     # song. Without this a delete only touched Music Assistant's database and
     # the next sync re-imported the like (issue #82).
     ProviderFeature.LIBRARY_TRACKS_EDIT,
+    # Like / dislike / clear a track's rating on YouTube Music. MA 2.11+ sends
+    # True/False/None; older releases pass False for unfavorite (see
+    # set_favorite).
+    ProviderFeature.FAVORITE_TRACKS_EDIT,
     # Subscribed shows. Safe to declare unconditionally alongside the others
     # only because get_library_podcasts goes through the same guards as every
     # other library method: without auth it raises rather than reporting an
@@ -3874,6 +3878,46 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 return True
             self._warn_library_error(f"library_remove for {prov_item_id}", err)
             return False
+
+    async def set_favorite(
+        self, prov_item_id: str, media_type: MediaType, favorite: bool | None
+    ) -> None:
+        """Sync a track favourite (like / dislike) to YouTube Music.
+
+        Clearing a favourite sends nothing: on this provider a liked song is a
+        library song, so un-rating it would also drop it from the library at the
+        next sync. Unliking stays the job of removing the track from the library.
+        """
+        if media_type != MediaType.TRACK:
+            return
+        if not self._authenticated:
+            self.logger.debug(
+                "Ignoring set_favorite for %s: not authenticated", prov_item_id
+            )
+            return
+        await self._ensure_uploads_known(media_type)
+        if self._is_upload_item(prov_item_id, media_type):
+            return
+        if favorite is True:
+            rating = "LIKE"
+        elif favorite is False:
+            # MA 2.11+ has tri-state favourites and passes False for dislike.
+            # Older releases pass False for "remove from favourites", which is
+            # a clear, not a dislike; they have no favourites controller.
+            music = getattr(self.mass, "music", None)
+            if getattr(music, "favorites", None) is None:
+                return
+            rating = "DISLIKE"
+        else:
+            return
+        # The id may carry a trim window ("VIDEOID@start-end"); only the bare
+        # video id rates.
+        video_id, _, _ = _split_track_id(prov_item_id)
+        try:
+            await asyncio.to_thread(self._ytmusic.rate_song, video_id, rating)
+        except Exception as err:
+            # MA dispatches this fire-and-forget; do not raise.
+            self._warn_library_error(f"set_favorite for {video_id}", err)
 
     # ------------------------------------------------------------------
     # Recommendations (home feed)
