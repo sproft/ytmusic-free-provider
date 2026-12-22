@@ -1,0 +1,24 @@
+name: "Provider Watcher"
+description: "Keeps the ytmusic_free provider installed in the media server across container restarts. Installs provider 1.6.0."
+version: "1.6.0"
+slug: ma_provider_watcher
+init: false
+boot: auto
+docker_api: true
+arch:
+  - aarch64
+  - amd64
+  - armhf
+  - armv7
+  - i386
+options:
+  auto_update: false
+  update_interval_hours: 24
+  ma_container: auto
+  python_version: auto
+schema:
+  auto_update: bool
+  update_interval_hours: int(1,)
+  ma_container: str
+  python_version: str
+url: "https://github.com/sproft/ytmusic-free-provider/blob/main/WATCHER_ADDON.md"
