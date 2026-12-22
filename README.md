@@ -12,7 +12,7 @@ An independent, community-built provider that adds free YouTube Music streaming 
 | `ytmusicapi` | Search, metadata, and library sync (optional auth) |
 | `yt-dlp` | Extract direct audio stream URLs and playlist tracks |
 
-Audio stream URLs are resolved without a login. Which of YouTube's internal clients does that resolving is left to yt-dlp's own defaults rather than pinned here, because the client that works anonymously keeps moving: the Android Music client this provider originally named has since been removed from yt-dlp entirely, and the Android and iOS clients now require a PO token, which an anonymous session cannot supply. yt-dlp tracks that target for us. This is the same general approach used by NewPipe and SimpMusic on Android.
+Audio stream URLs are resolved without a login, unless you opt in to one of the cookie settings described under [Authentication](#authentication-optional). Which of YouTube's internal clients does that resolving is left to yt-dlp's own defaults rather than pinned here, because the client that works anonymously keeps moving: the Android Music client this provider originally named has since been removed from yt-dlp entirely, and the Android and iOS clients now require a PO token, which an anonymous session cannot supply. yt-dlp tracks that target for us. This is the same general approach used by NewPipe and SimpMusic on Android.
 
 For playlists, `yt-dlp` is used as a fallback when `ytmusicapi` cannot parse the unauthenticated playlist response from YouTube, ensuring playlists work without a login.
 
@@ -29,6 +29,8 @@ The Music Assistant maintainers have stated more than once that they do not want
 - Do not open issues, discussions, or support requests about this provider on the Music Assistant repositories, Discord, or forum.
 - Do not mention this provider when reporting an unrelated Music Assistant bug. If you hit a problem in Music Assistant itself, reproduce it with this provider removed before reporting it upstream.
 - Report anything about this provider here, on this repository's [issue tracker](https://github.com/sproft/ytmusic-free-provider/issues).
+
+On Music Assistant 2.11 and newer, the **Get help** button on this provider's settings page opens that issue tracker. Its **Known issues** button still searches Music Assistant's own support repository, which a provider cannot change, so look for known problems in this repository's [open issues](https://github.com/sproft/ytmusic-free-provider/issues) instead.
 
 Keeping these reports here respects the Music Assistant team's wishes and keeps them out of a project they have asked not to be involved with.
 
@@ -225,6 +227,8 @@ Authentication is **not required** for search, browse, and playback. However, ad
 - Personalized recommendations (home feed)
 - Optionally, what you play fed back into your YouTube Music history, so those recommendations follow your listening (see [below](#letting-your-listening-shape-the-recommendations))
 - Library editing (add/remove items)
+- Liking and disliking tracks, synced to your YouTube Music ratings (see **Ratings** under [Supported features](#supported-features))
+- Optionally, a retry with your cookie when YouTube's bot check blocks anonymous playback (see [Troubleshooting](#troubleshooting))
 
 ### Setup
 
@@ -279,7 +283,9 @@ Adding a track to your library in Music Assistant already likes it on YouTube Mu
 | Played tracks added to your YouTube Music history (opt-in) | ❌ | ✅ |
 | Library editing (add/remove) | ❌ | ✅ |
 | Like / dislike track ratings (synced to YouTube Music) | ❌ | ✅ |
+| Cookie retry when YouTube's bot check blocks playback (opt-in) | ❌ | ✅ |
 | Multiple accounts side by side | ✅ | ✅ |
+| Metadata language and location ([details](#language-and-location)) | ✅ | ✅ |
 | Podcasts: search, browse a show, play episodes | ✅ | ✅ |
 | Podcast library sync (subscribed shows) | ❌ | ✅ |
 
@@ -290,6 +296,17 @@ Adding a track to your library in Music Assistant already likes it on YouTube Mu
 > With a cookie, the shows you subscribe to sync into your library alongside your music. The two auto-generated entries YouTube returns there, "New Episodes" and "Saved episodes", are skipped: they are not shows, and syncing them would leave two pseudo-subscriptions in your library that you cannot remove. Saved individual episodes are not synced, because the server's library has no place to put an episode outside its show.
 >
 > The subscribed-shows sync is the one part of this provider that has not been checked against a live account, because doing so needs credentials. If your subscriptions do not appear, or appear wrongly, please say so in [#52](https://github.com/sproft/ytmusic-free-provider/issues/52) with what you see.
+
+### Language and location
+
+YouTube Music answers in English unless told otherwise. Two provider settings change that, with or without a cookie:
+
+- **Metadata language** is the language YouTube Music answers in: track, album and artist names where YouTube has them in that language, shelf titles and the recommendation rows. It offers the 17 languages ytmusicapi supports.
+- **Location** takes a two-letter country code, such as `JP` or `US`, and tailors charts, recommendations and search to that country. Left empty, YouTube decides from the server's IP address.
+
+Changing either one clears this provider's cached lookups, so they come back in the new language right away.
+
+**Search.** The ytmusicapi that Music Assistant ships (1.12.3, as of Music Assistant 2.11.1) cannot read localized search results: in any language but English, every search by type comes back empty. When that happens the provider repeats the search in English, so search keeps working, with English names in its results, while browsing and recommendations stay in your language. ytmusicapi 1.12.4 fixes this for most languages, though Japanese playlist search still falls back to English there. Background: [#111](https://github.com/sproft/ytmusic-free-provider/issues/111).
 
 ### Finding plain YouTube videos
 
@@ -358,11 +375,12 @@ playlist links.)
 - Check MA logs for import errors during startup.
 
 **Track fails to play / `UnplayableMediaError`**
-- yt-dlp may need updating: run `pip install -U yt-dlp` inside the MA container.
+- yt-dlp may need updating: run `pip install -U --pre "yt-dlp[default]"` inside the MA container, then restart the server so the running process picks up the new module.
 - Some tracks are region-locked or removed and cannot be streamed.
 
 **YouTube asks to confirm you are not a bot**
-- With **Browser cookie**, you can enable **Use browser cookie when anonymous playback is blocked**. It is off by default and only retries this specific bot check with a cookie verified at startup. A successful retry allows cookie playback for one hour; other failures do not activate it. Cookie failures return to anonymous playback.
+- The log shows `Sign in to confirm you're not a bot`. YouTube asks this when it has flagged the IP address the server connects from, and home connections get flagged too. It usually lifts on its own within a few hours, and reconnecting the router for a new public IP often clears it at once. Running `python -m yt_dlp -v -F "https://music.youtube.com/watch?v=VIDEOID"` inside the server container shows whether the whole IP is blocked.
+- Since 1.4.0, with **Browser cookie** you can enable **Use browser cookie when anonymous playback is blocked**. It is off by default and retries only this specific bot check, with the cookie verified at startup. After a successful retry, playback uses the cookie for one hour; other errors never activate it. If the retry with the cookie fails as well, the track fails with the original bot-check error, and a cookie that stops working during that hour sends playback back to anonymous.
 - This is only supported for a personal account with account index 0. Brand accounts and other account indices still play anonymously because yt-dlp cannot select those identities from these settings.
 - Using an authenticated account for unofficial playback can expose it to restrictions or suspension by YouTube. Enable the fallback only if you accept that account risk; it does not guarantee protection. Cookies stay in memory and are sent only to YouTube over HTTPS, not as a global media-CDN header.
 
@@ -402,7 +420,7 @@ playlist links.)
 
 **Playback fails with 403 on some tracks**
 - Fixed in current versions. YouTube puts a pre-roll ad in front of some tracks, and the stream URL it returns is not valid until that ad window has passed. The provider now waits it out before handing the URL to the server. Before the fix these tracks resolved fine and then failed at playback, logging `Skipping unplayable item`.
-- This needs yt-dlp 2025.12.8 or newer, which the manifest now requires. `pip` will not upgrade a requirement that is already satisfied, so an installation that first resolved before that floor keeps its old yt-dlp. Check with `python -c "import yt_dlp; print(yt_dlp.version.__version__)"` inside the server container and upgrade with `pip install --upgrade "yt-dlp[default]"` if it is older, then restart the server so the running process picks up the new module.
+- This needs yt-dlp 2025.12.8 or newer. The provider asks pip for a newer yt-dlp every time it starts, so an older copy is normally upgraded on its own, but the running server keeps the module it already imported until it restarts. Check with `python -c "import yt_dlp; print(yt_dlp.version.__version__)"` inside the server container. If it is older, upgrade with `pip install --upgrade "yt-dlp[default]"` and restart the server so the running process picks up the new module.
 - Releases between 2025.08.20 and 2025.11.12 report the ad window on every track whether or not there is an ad. The provider detects those and skips the wait, so it does not add a delay to every track. Background: [#51](https://github.com/sproft/ytmusic-free-provider/issues/51).
 
 **A track stops after about a minute and the next one starts**

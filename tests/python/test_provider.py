@@ -1800,6 +1800,8 @@ def test_get_config_entries_returns_expected_keys():
         ytm.CONF_SYNC_UPLOADS,
         ytm.CONF_REPORT_HISTORY,
         ytm.CONF_PREFER_AUDIO_QUALITY,
+        ytm.CONF_LANGUAGE,
+        ytm.CONF_LOCATION,
         ytm.CONF_FILTER_AI_MUSIC,
         ytm.CONF_AI_BLOCKLIST,
         ytm.CONF_AI_BLOCKLIST_URL,
@@ -1845,7 +1847,7 @@ def test_instance_get_config_entries_needs_no_init(provider):
     config reads, and no async-init state."""
     provider._ytmusic = None
     entries = asyncio.run(provider.get_config_entries())
-    assert len(entries) == 11
+    assert len(entries) == 13
 
 
 # ---------------------------------------------------------------------------

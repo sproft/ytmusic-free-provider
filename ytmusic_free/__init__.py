@@ -24,7 +24,7 @@ from __future__ import annotations
 # never reach an install. And Music Assistant would throw it away anyway:
 # ProviderManifest has no version field and mashumaro drops unknown keys, so the
 # manifest object handed to the provider never carries one. See issue #68.
-__version__ = "1.3.0"
+__version__ = "1.5.0"
 
 import asyncio
 import copy
@@ -460,6 +460,8 @@ CONF_FILTER_AI_MUSIC = "filter_ai_music"
 CONF_AI_BLOCKLIST = "ai_blocklist"
 CONF_AI_BLOCKLIST_URL = "ai_blocklist_url"
 CONF_REPORT_HISTORY = "report_history"
+CONF_LANGUAGE = "language"
+CONF_LOCATION = "location"
 
 # Seconds a track has to play before it counts as listened; shorter plays are skips.
 HISTORY_MIN_SECONDS = 30
@@ -474,6 +476,37 @@ HISTORY_REPLAY_WITHIN = 60
 
 # Characters of the client playback nonce (cpn), YouTube's id for one playback.
 CPN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+
+# The languages YouTube Music answers in, keyed by ytmusicapi's codes (its
+# SUPPORTED_LANGUAGES). English is ytmusicapi's default, and with it and no
+# location the provider builds its clients exactly as before these settings
+# existed (issue #111).
+DEFAULT_LANGUAGE = "en"
+METADATA_LANGUAGES: dict[str, str] = {
+    "en": "English",
+    "ar": "Arabic",
+    "cs": "Czech",
+    "de": "German",
+    "es": "Spanish",
+    "fr": "French",
+    "hi": "Hindi",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "nl": "Dutch",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "tr": "Turkish",
+    "ur": "Urdu",
+    "zh_CN": "Chinese (Simplified)",
+    "zh_TW": "Chinese (Traditional)",
+}
+
+# Where an instance keeps the language and location its cached lookups were
+# fetched in, see _apply_metadata_locale. Persistent and long-lived, so neither a
+# cache clear nor the expiry cleanup makes a later start mistake it for a change.
+METADATA_LOCALE_CACHE_KEY = "metadata_locale"
+METADATA_LOCALE_CACHE_TTL = 10 * 365 * 86400
 
 # How long a fetched remote blocklist is trusted before a refresh is scheduled.
 # These lists change on the order of days, and the refresh happens in the
@@ -1086,6 +1119,16 @@ def _is_private_video_error(err: Exception) -> bool:
     return "private video" in str(err).lower()
 
 
+def _accept_language(language: str) -> str:
+    """The Accept-Language header for a ytmusicapi language code (zh_CN as zh-CN).
+
+    English keeps the exact header the cookie path always sent.
+    """
+    if language == DEFAULT_LANGUAGE:
+        return "en-US,en;q=0.5"
+    return f"{language.replace('_', '-')},en;q=0.5"
+
+
 def _is_bot_check_error(err: Exception) -> bool:
     """Whether YouTube refused yt-dlp with "Sign in to confirm you're not a bot".
 
@@ -1365,6 +1408,33 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             "48 kbps AAC stream. Leave enabled unless you have a specific reason not to.",
         ),
         ConfigEntry(
+            key=CONF_LANGUAGE,
+            type=ConfigEntryType.STRING,
+            label="Metadata language",
+            default_value=DEFAULT_LANGUAGE,
+            required=False,
+            options=tuple(
+                ConfigValueOption(title=title, value=code)
+                for code, title in METADATA_LANGUAGES.items()
+            ),
+            description="The language YouTube Music answers in: track, album and artist "
+            "names where YouTube has them in that language, shelf titles and the "
+            "recommendation rows. On the ytmusicapi that Music Assistant currently ships, "
+            "search results stay in English for most languages (see the README). "
+            "Changing it clears this provider's cached lookups, so the new language "
+            "shows up right away.",
+        ),
+        ConfigEntry(
+            key=CONF_LOCATION,
+            type=ConfigEntryType.STRING,
+            label="Location",
+            default_value="",
+            required=False,
+            description="Two-letter country code, for example JP or US, that YouTube "
+            "Music tailors charts, recommendations and search to. Leave empty to let "
+            "YouTube decide from the server's IP address.",
+        ),
+        ConfigEntry(
             key=CONF_FILTER_AI_MUSIC,
             type=ConfigEntryType.BOOLEAN,
             label="Filter AI-generated music",
@@ -1415,6 +1485,13 @@ class YoutubeMusicFreeProvider(MusicProvider):
     _ytmusic = None
     _yt_dlp_module = None
     _prefer_quality: bool = True
+    # The metadata language and location (issue #111), set in handle_async_init
+    # once checked against the installed ytmusicapi.
+    _language: str = DEFAULT_LANGUAGE
+    _location: str = ""
+    # Anonymous English client for the filtered searches a localized client
+    # cannot answer, see _text_search. Created on first use.
+    _ytmusic_english = None
     # Set from the installed yt-dlp version the first time a stream is
     # resolved. Defaults to True so the pre-roll wait is on unless a version we
     # know to be wrong about it is detected: the guard exists to suppress one
@@ -1532,6 +1609,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
         prefer_quality = self.config.get_value(CONF_PREFER_AUDIO_QUALITY)
         self._prefer_quality = True if prefer_quality is None else bool(prefer_quality)
         self._sync_uploads = bool(self.config.get_value(CONF_SYNC_UPLOADS))
+        # Before any client is built: _create_ytmusic_client and
+        # _build_auth_headers both read the locale.
+        self._language, self._location = await asyncio.to_thread(self._configured_locale)
+        self._ytmusic_english = None
+        await self._apply_metadata_locale()
 
         self._load_ai_filter_config()
         if self._ai_filter_enabled and self._ai_blocklist_url:
@@ -1791,11 +1873,84 @@ class YoutubeMusicFreeProvider(MusicProvider):
     def _create_ytmusic_client(
         self, auth: dict[str, str] | None = None, user: str | None = None
     ):
-        """Create a YTMusic client, optionally with authentication."""
+        """Create a YTMusic client in the configured locale, optionally authenticated."""
         ytmusicapi = importlib.import_module("ytmusicapi")
         if auth:
-            return ytmusicapi.YTMusic(auth=auth, user=user)
-        return ytmusicapi.YTMusic()
+            return ytmusicapi.YTMusic(auth=auth, user=user, **self._locale_kwargs())
+        return ytmusicapi.YTMusic(**self._locale_kwargs())
+
+    def _locale_kwargs(self) -> dict[str, str]:
+        """YTMusic's language and location arguments; none at all for the defaults."""
+        kwargs: dict[str, str] = {}
+        if self._language != DEFAULT_LANGUAGE:
+            kwargs["language"] = self._language
+        if self._location:
+            kwargs["location"] = self._location
+        return kwargs
+
+    def _configured_locale(self) -> tuple[str, str]:
+        """The configured metadata language and location, checked against ytmusicapi.
+
+        YTMusic raises on a language or location it does not know, which would
+        leave the provider without any client, so an unknown value is logged and
+        replaced by the default instead (issue #111).
+        """
+        language = str(self.config.get_value(CONF_LANGUAGE) or DEFAULT_LANGUAGE)
+        location = str(self.config.get_value(CONF_LOCATION) or "").strip().upper()
+        try:
+            constants = importlib.import_module("ytmusicapi.constants")
+        except ImportError:
+            return language, location
+        if language not in getattr(constants, "SUPPORTED_LANGUAGES", {language}):
+            self.logger.warning(
+                "Metadata language %r is not supported by the installed ytmusicapi; using English",
+                language,
+            )
+            language = DEFAULT_LANGUAGE
+        if location and location not in getattr(constants, "SUPPORTED_LOCATIONS", {location}):
+            self.logger.warning(
+                "Location %r is not a country code YouTube Music supports; leaving the "
+                "location to YouTube",
+                location,
+            )
+            location = ""
+        return language, location
+
+    async def _apply_metadata_locale(self) -> None:
+        """Clear this instance's cached lookups when the metadata locale changed.
+
+        Cached catalog lookups and the home feed hold whatever language and
+        location they were fetched in, and Music Assistant keys the cache on the
+        method arguments only, so a new language would otherwise show up entry by
+        entry as they expire, up to 30 days later. The locale of the current
+        cache is kept under METADATA_LOCALE_CACHE_KEY; an instance without that
+        entry has an English cache with no location, which is what every release
+        before these settings fetched. Failing here only leaves the cache as it
+        is, so it never stops the provider loading.
+        """
+        current = f"{self._language}:{self._location}"
+        try:
+            cache = self.mass.cache
+            stored = await cache.get(METADATA_LOCALE_CACHE_KEY, provider=self.instance_id)
+            previous = stored or f"{DEFAULT_LANGUAGE}:"
+            if previous != current:
+                await cache.delete(None, provider=self.instance_id)
+                self.logger.info(
+                    "Metadata language or location changed from %s to %s; cleared this "
+                    "provider's cached lookups",
+                    previous,
+                    current,
+                )
+            if stored != current:
+                await cache.set(
+                    METADATA_LOCALE_CACHE_KEY,
+                    current,
+                    expiration=METADATA_LOCALE_CACHE_TTL,
+                    provider=self.instance_id,
+                    persistent=True,
+                )
+        except Exception as err:  # noqa: BLE001 - a stale cache must not fail the load
+            self.logger.debug("Could not check the cached metadata locale: %s", err)
 
     @property
     def instance_name_postfix(self) -> str | None:
@@ -1910,7 +2065,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             ),
             "accept": "*/*",
-            "accept-language": "en-US,en;q=0.5",
+            "accept-language": _accept_language(self._language),
             "content-type": "application/json",
             "x-goog-authuser": str(auth_user),
             "x-origin": YTM_DOMAIN,
@@ -1947,12 +2102,20 @@ class YoutubeMusicFreeProvider(MusicProvider):
         parsed_results = SearchResults()
 
         async def _search_type(ytm_filter: str | None) -> list[dict]:
-            return await asyncio.to_thread(
+            results = await asyncio.to_thread(
                 self._ytmusic.search,
                 query=search_query,
                 filter=ytm_filter,
                 limit=limit,
             )
+            if results or not ytm_filter or self._language == DEFAULT_LANGUAGE:
+                return results
+            # ytmusicapi 1.12.2 and 1.12.3, which Music Assistant ships, drop every
+            # filtered shelf whose localized title lacks the English type name, so a
+            # localized client finds nothing at all; 1.12.4 still misses Japanese
+            # playlist shelves. An English client answers, with English names
+            # (issue #111).
+            return await asyncio.to_thread(self._english_search, search_query, ytm_filter, limit)
 
         # YTM has no multi-type search, and an unfiltered search skews heavily
         # to songs and videos so artists and playlists rarely surface
@@ -2197,6 +2360,18 @@ class YoutubeMusicFreeProvider(MusicProvider):
             return ("playlist", list_match.group(1))
 
         return None
+
+    def _english_search(self, query: str, ytm_filter: str, limit: int) -> list[dict]:
+        """Run one filtered search on an anonymous English client (see _text_search).
+
+        Anonymous because a catalog search needs no account, so the cookie stays
+        on the one client. The configured location still applies.
+        """
+        if self._ytmusic_english is None:
+            ytmusicapi = importlib.import_module("ytmusicapi")
+            location = {"location": self._location} if self._location else {}
+            self._ytmusic_english = ytmusicapi.YTMusic(**location)
+        return self._ytmusic_english.search(query=query, filter=ytm_filter, limit=limit)
 
     async def _search_by_url(
         self,

@@ -115,6 +115,8 @@ def main() -> None:
     check_on_played_contract(provider)
     check_ytmusicapi_contract()
     check_auth_notice_contract()
+    check_cache_contract()
+    check_metadata_languages(provider)
     print("server contract ok")
 
 
@@ -280,6 +282,48 @@ def check_auth_notice_contract() -> None:
                     f"not {wanted}; revisit the error codes in _sync_auth_notice."
                 )
     print("auth notice contract ok")
+
+
+def check_cache_contract() -> None:
+    """Fail when the cache calls behind the metadata locale stop binding (issue #111).
+
+    _apply_metadata_locale swallows every failure so a cache problem never stops
+    a load, which also means a renamed parameter would quietly stop it clearing
+    the cache after a language change. These are the exact calls it makes.
+    """
+    from music_assistant.controllers.cache import CacheController
+
+    calls = {
+        "get": (("metadata_locale",), {"provider": "ytmusic_free--contract"}),
+        "set": (
+            ("metadata_locale", "ja:JP"),
+            {"expiration": 1, "provider": "ytmusic_free--contract", "persistent": True},
+        ),
+        "delete": ((None,), {"provider": "ytmusic_free--contract"}),
+    }
+    for name, (args, kwargs) in calls.items():
+        try:
+            inspect.signature(getattr(CacheController, name)).bind(None, *args, **kwargs)
+        except (AttributeError, TypeError) as err:
+            raise SystemExit(
+                f"CacheController.{name} no longer takes the provider's call: {err}"
+            ) from err
+    print("cache contract ok")
+
+
+def check_metadata_languages(provider) -> None:
+    """Fail when the language dropdown offers one the image's ytmusicapi refuses.
+
+    The provider runs on the ytmusicapi this image ships. A language it does not
+    know would only log a warning and fall back to English at load, so nothing
+    else in CI would notice (issue #111).
+    """
+    from ytmusicapi.constants import SUPPORTED_LANGUAGES
+
+    unknown = sorted(set(provider.METADATA_LANGUAGES) - set(SUPPORTED_LANGUAGES))
+    if unknown:
+        raise SystemExit(f"ytmusicapi in this image does not support languages {unknown}")
+    print(f"metadata languages ok: {len(provider.METADATA_LANGUAGES)} offered")
 
 
 if __name__ == "__main__":
