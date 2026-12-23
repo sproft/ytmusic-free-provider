@@ -203,7 +203,7 @@ pkg_out="$(sh "$SCRIPT" --repository-addon "$PKG" 2>&1)"; pkg_rc=$?
 assert_eq "store package generates with no network or docker" "0" "$pkg_rc"
 assert_contains "store package names its provider version" "Wrote the add-on store package" "$pkg_out"
 
-for _f in config.yaml build.yaml Dockerfile run.sh watcher_lib.sh translations/en.yaml; do
+for _f in config.yaml build.yaml Dockerfile fetch_provider.sh run.sh watcher_lib.sh translations/en.yaml; do
     if diff "$REPO_ROOT/ma_provider_watcher/$_f" "$PKG/$_f" >/dev/null 2>&1; then
         pass "committed ma_provider_watcher/$_f matches the installer"
     else
@@ -219,14 +219,123 @@ assert_contains "store add-on carries the provider version" \
 assert_contains "store add-on has the container override" "ma_container: auto" "$pkg_config"
 assert_contains "store add-on has the Python override" "python_version: auto" "$pkg_config"
 assert_contains "store add-on links its documentation" "url: \"https://github.com/" "$pkg_config"
+pkg_dockerfile="$(cat "$PKG/Dockerfile" 2>/dev/null)"
 assert_contains "store Dockerfile installs exactly that release" \
-    "/tar.gz/v$CHECKOUT_VERSION\"" "$(cat "$PKG/Dockerfile" 2>/dev/null)"
+    "ARG PROVIDER_VERSION=\"$CHECKOUT_VERSION\"" "$pkg_dockerfile"
+assert_contains "store Dockerfile downloads through fetch_provider.sh" \
+    "sh /fetch_provider.sh" "$pkg_dockerfile"
+
+# Only the architectures Music Assistant runs on, on a fixed base image: the
+# 32-bit base images stopped at Alpine 3.22, and :latest moves under a build.
+pkg_build="$(cat "$PKG/build.yaml" 2>/dev/null)"
+case "$pkg_config$pkg_build" in
+    *armhf*|*armv7*|*i386*) fail "store add-on offers no 32-bit architectures" "$pkg_build" ;;
+    *) pass "store add-on offers no 32-bit architectures" ;;
+esac
+case "$pkg_build" in
+    *:latest*) fail "store build.yaml pins its base images" "$pkg_build" ;;
+    *) pass "store build.yaml pins its base images" ;;
+esac
+assert_contains "store build.yaml builds amd64" "amd64: ghcr.io/home-assistant/amd64-base:3." "$pkg_build"
+assert_contains "store build.yaml builds aarch64" "aarch64: ghcr.io/home-assistant/aarch64-base:3." "$pkg_build"
+
+# fetch_provider.sh, with curl stubbed. The window it covers: a version bump is
+# merged before its tag exists, and Home Assistant offers the update at once.
+FP="$PKG/fetch_provider.sh"
+FPT="$(mktemp -d)"
+export FPT  # read by the curl stub
+mkdir -p "$FPT/bin" "$FPT/srv"
+make_tarball() {
+    # make_tarball <name> <version|none>: a codeload-style tarball in $FPT/srv
+    rm -rf "$FPT/build/$1"
+    _d="$FPT/build/$1/ytmusic-free-provider-x"
+    mkdir -p "$_d"
+    if [ "$2" != none ]; then
+        mkdir -p "$_d/ytmusic_free"
+        printf '__version__ = "%s"\n' "$2" > "$_d/ytmusic_free/__init__.py"
+        printf '{}\n' > "$_d/ytmusic_free/manifest.json"
+    fi
+    tar -czf "$FPT/srv/$1.tgz" -C "$FPT/build/$1" ytmusic-free-provider-x
+}
+# The stub serves $FPT/srv/<last path segment of the URL>.tgz, or fails like a
+# 404 under curl -f. It records every URL it was asked for.
+cat > "$FPT/bin/curl" <<'STUBEOF'
+#!/bin/sh
+out=""; url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) shift; out="$1" ;;
+        http*) url="$1" ;;
+    esac
+    shift
+done
+printf '%s\n' "$url" >> "$FPT/urls"
+f="$FPT/srv/${url##*/}.tgz"
+[ -f "$f" ] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
+cp "$f" "$out"
+STUBEOF
+chmod +x "$FPT/bin/curl"
+run_fetch() {
+    # run_fetch <args...>: sets fp_out, fp_rc; installs into $FPT/dest
+    rm -rf "$FPT/dest" "$FPT/urls"
+    fp_out="$(DEST="$FPT/dest" PATH="$FPT/bin:$PATH" sh "$FP" "$@" 2>&1)"; fp_rc=$?
+}
+
+rm -f "$FPT/srv/"*.tgz
+make_tarball v1.6.0 1.6.0
+make_tarball main 1.7.0
+run_fetch 1.6.0 sproft/ytmusic-free-provider
+assert_eq "fetch_provider installs the release tag" "0" "$fp_rc"
+assert_eq "fetch_provider copies the provider" "__version__ = \"1.6.0\"" "$(cat "$FPT/dest/__init__.py" 2>/dev/null)"
+assert_eq "fetch_provider asks for the tag only, when it exists" \
+    "https://codeload.github.com/sproft/ytmusic-free-provider/tar.gz/v1.6.0" "$(cat "$FPT/urls" 2>/dev/null)"
+
+rm -f "$FPT/srv/"*.tgz
+make_tarball main 1.6.0
+run_fetch 1.6.0 sproft/ytmusic-free-provider
+assert_eq "fetch_provider falls back to main while the tag is missing" "0" "$fp_rc"
+assert_contains "the fallback says why" "trying main" "$fp_out"
+assert_eq "the fallback installs main's provider" "__version__ = \"1.6.0\"" "$(cat "$FPT/dest/__init__.py" 2>/dev/null)"
+
+rm -f "$FPT/srv/"*.tgz
+make_tarball main 1.7.0
+run_fetch 1.6.0 sproft/ytmusic-free-provider
+if [ "$fp_rc" -ne 0 ]; then pass "fetch_provider refuses a main that moved past the version"
+else fail "fetch_provider refuses a main that moved past the version" "exit code was 0"; fi
+assert_contains "the refusal names both versions" "provider 1.7.0, not 1.6.0" "$fp_out"
+if [ -e "$FPT/dest" ]; then fail "a refused download installs nothing"
+else pass "a refused download installs nothing"; fi
+
+rm -f "$FPT/srv/"*.tgz
+make_tarball v1.6.0 1.5.0
+run_fetch 1.6.0 sproft/ytmusic-free-provider
+if [ "$fp_rc" -ne 0 ]; then pass "fetch_provider refuses a tag carrying another version"
+else fail "fetch_provider refuses a tag carrying another version" "exit code was 0"; fi
+
+rm -f "$FPT/srv/"*.tgz
+run_fetch 1.6.0 sproft/ytmusic-free-provider
+if [ "$fp_rc" -ne 0 ]; then pass "fetch_provider fails when neither tag nor main downloads"
+else fail "fetch_provider fails when neither tag nor main downloads" "exit code was 0"; fi
+
+rm -f "$FPT/srv/"*.tgz
+make_tarball v1.6.0 none
+run_fetch 1.6.0 sproft/ytmusic-free-provider
+if [ "$fp_rc" -ne 0 ]; then pass "fetch_provider fails on a tarball without the provider"
+else fail "fetch_provider fails on a tarball without the provider" "exit code was 0"; fi
+assert_contains "that failure says what is missing" "no ytmusic_free/__init__.py" "$fp_out"
+
+rm -f "$FPT/srv/"*.tgz
+make_tarball checkout 1.6.0
+run_fetch 1.6.0 sproft/ytmusic-free-provider "http://127.0.0.1:8000/checkout"
+assert_eq "fetch_provider takes an explicit URL (CI)" "0" "$fp_rc"
+assert_eq "an explicit URL is the only download" "http://127.0.0.1:8000/checkout" "$(cat "$FPT/urls" 2>/dev/null)"
+rm -rf "$FPT"
 
 pkg_runsh="$(cat "$PKG/run.sh" 2>/dev/null)"
 assert_contains "store run.sh bakes in no container" 'MA_DEFAULT=""' "$pkg_runsh"
 assert_contains "store run.sh bakes in no Python version" 'PYTHON_DEFAULT=""' "$pkg_runsh"
 assert_contains "store run.sh has no installer re-run hint" 'INSTALLER_URL=""' "$pkg_runsh"
-assert_contains "store run.sh never asks docker about an empty name" "ma_container_id()" "$pkg_runsh"
+assert_contains "store watcher looks the container up by exact name" "ma_container_id() {" "$(cat "$PKG/watcher_lib.sh" 2>/dev/null)"
 assert_contains "store run.sh reads the Python version at runtime" "ma_python()" "$pkg_runsh"
 assert_contains "store run.sh warns about a second watcher" "more than one Provider Watcher" "$pkg_runsh"
 if [ -d "$PKG/ytmusic_free" ]; then

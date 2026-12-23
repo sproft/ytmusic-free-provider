@@ -68,9 +68,6 @@ docker_api: true
 arch:
   - aarch64
   - amd64
-  - armhf
-  - armv7
-  - i386
 options:
   auto_update: false
   update_interval_hours: 24
@@ -93,12 +90,11 @@ The `options`/`schema` block exposes the [Auto-update](#auto-update) settings an
 
 ```yaml
 build_from:
-  aarch64: ghcr.io/home-assistant/aarch64-base:latest
-  amd64: ghcr.io/home-assistant/amd64-base:latest
-  armhf: ghcr.io/home-assistant/armhf-base:latest
-  armv7: ghcr.io/home-assistant/armv7-base:latest
-  i386: ghcr.io/home-assistant/i386-base:latest
+  aarch64: ghcr.io/home-assistant/aarch64-base:3.24
+  amd64: ghcr.io/home-assistant/amd64-base:3.24
 ```
+
+Only the two architectures Music Assistant runs on: its own add-on offers no others, and Home Assistant stopped publishing 32-bit base images after Alpine 3.22. The base images are pinned so an image builds the same way next month; `BASE_IMAGE_TAG` in the installer is the one place to raise.
 
 ---
 
@@ -118,7 +114,7 @@ RUN chmod +x /run.sh && sed -i 's/\r//' /run.sh
 ENTRYPOINT ["/run.sh"]
 ```
 
-The add-on store package replaces the `COPY ytmusic_free/` line with a download of the release tag matching its version; see [its Dockerfile](ma_provider_watcher/Dockerfile).
+The add-on store package replaces the `COPY ytmusic_free/` line with [`fetch_provider.sh`](ma_provider_watcher/fetch_provider.sh), which downloads the release tag matching the add-on's version; see [its Dockerfile](ma_provider_watcher/Dockerfile). A version bump is merged before its tag is pushed, and Home Assistant offers the update as soon as the merge lands, so while the tag is missing the script takes `main` instead. Either download must carry exactly the add-on's version, or the build fails. CI builds this image on amd64 and aarch64 (the `addon-image` job in `test.yml`).
 
 ---
 

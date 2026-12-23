@@ -401,9 +401,6 @@ docker_api: true
 arch:
   - aarch64
   - amd64
-  - armhf
-  - armv7
-  - i386
 options:
   auto_update: false
   update_interval_hours: 24
@@ -453,13 +450,16 @@ configuration:
 EOF
 
 log "Writing build.yaml"
-cat > "$ADDON_DIR/build.yaml" <<'EOF'
+# A fixed base rather than :latest, so an image builds the same way next month.
+# Only the two architectures Music Assistant itself runs on: its add-on offers
+# no others, and Home Assistant stopped publishing 32-bit base images after
+# Alpine 3.22, so their :latest tags no longer move. BASE_IMAGE_TAG is the one
+# place to raise; CI builds the store image on it.
+BASE_IMAGE_TAG="3.24"
+cat > "$ADDON_DIR/build.yaml" <<EOF
 build_from:
-  aarch64: ghcr.io/home-assistant/aarch64-base:latest
-  amd64: ghcr.io/home-assistant/amd64-base:latest
-  armhf: ghcr.io/home-assistant/armhf-base:latest
-  armv7: ghcr.io/home-assistant/armv7-base:latest
-  i386: ghcr.io/home-assistant/i386-base:latest
+  aarch64: ghcr.io/home-assistant/aarch64-base:$BASE_IMAGE_TAG
+  amd64: ghcr.io/home-assistant/amd64-base:$BASE_IMAGE_TAG
 EOF
 
 log "Writing Dockerfile"
@@ -467,6 +467,8 @@ if [ -n "$REPOSITORY_ADDON" ]; then
     # The release is fetched while Home Assistant builds the image, which it does
     # on install and on every add-on update. The add-on's version is the
     # release's number, so each update installs exactly that release.
+    # fetch_provider.sh does the download; see its own comments for why it can
+    # fall back to main and why it checks the version either way.
     cat > "$ADDON_DIR/Dockerfile" <<EOF
 ARG BUILD_FROM
 FROM \$BUILD_FROM
@@ -475,17 +477,15 @@ RUN apk add --no-cache docker-cli bash curl tar jq
 
 # The provider release this add-on version installs: the add-on's version is
 # the release's number, and Home Assistant rebuilds the image on every update.
-RUN set -eu; \\
-    tmp="\$(mktemp -d)"; \\
-    curl -fsSL --connect-timeout 10 --max-time 120 \\
-        "https://codeload.github.com/$REPO_OWNER/$REPO_NAME/tar.gz/$REF" \\
-        -o "\$tmp/provider.tgz"; \\
-    tar -xzf "\$tmp/provider.tgz" -C "\$tmp"; \\
-    src="\$(find "\$tmp" -maxdepth 2 -type d -name ytmusic_free | head -n1)"; \\
-    test -f "\$src/__init__.py"; \\
-    mkdir -p /provider/ytmusic_free; \\
-    cp -a "\$src/." /provider/ytmusic_free/; \\
-    rm -rf "\$tmp"
+# PROVIDER_URL is empty on Home Assistant; CI sets it to build from a tarball of
+# the checkout under test.
+ARG PROVIDER_VERSION="$PROVIDER_VERSION"
+ARG PROVIDER_REPO="$REPO_OWNER/$REPO_NAME"
+ARG PROVIDER_URL=""
+COPY fetch_provider.sh /fetch_provider.sh
+RUN sed -i 's/\r//' /fetch_provider.sh \\
+    && sh /fetch_provider.sh "\$PROVIDER_VERSION" "\$PROVIDER_REPO" "\$PROVIDER_URL" \\
+    && rm /fetch_provider.sh
 
 COPY watcher_lib.sh /watcher_lib.sh
 COPY run.sh /run.sh
@@ -493,6 +493,62 @@ RUN chmod +x /run.sh && sed -i 's/\r//' /run.sh /watcher_lib.sh
 
 ENTRYPOINT ["/run.sh"]
 EOF
+
+    log "Writing fetch_provider.sh"
+    cat > "$ADDON_DIR/fetch_provider.sh" <<'FETCHEOF'
+#!/bin/sh
+# Downloads the provider for the add-on store image into /provider/ytmusic_free.
+#
+#   fetch_provider.sh VERSION OWNER/REPO [URL]
+#
+# Without URL it takes the release tag vVERSION. A version bump is merged before
+# its tag is pushed, and Home Assistant offers the new add-on version as soon as
+# the merge lands, so an update in that window would find no tag and fail to
+# build. It then takes main instead, which is where the bump was just merged.
+# Whatever it downloaded has to carry exactly VERSION, so main never stands in
+# for a release it has moved past, and a wrong tag never installs quietly.
+#
+# DEST overrides /provider/ytmusic_free (the tests use it).
+set -eu
+
+version="${1:?usage: fetch_provider.sh VERSION OWNER/REPO [URL]}"
+repo="${2:?usage: fetch_provider.sh VERSION OWNER/REPO [URL]}"
+url="${3:-}"
+dest="${DEST:-/provider/ytmusic_free}"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+fetch() {
+    curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 "$1" -o "$tmp/provider.tgz"
+}
+
+if [ -n "$url" ]; then
+    echo "fetch_provider: downloading $url"
+    fetch "$url"
+elif fetch "https://codeload.github.com/$repo/tar.gz/v$version"; then
+    echo "fetch_provider: downloaded release v$version"
+else
+    echo "fetch_provider: release v$version is not downloadable (tag not pushed yet?); trying main" >&2
+    fetch "https://codeload.github.com/$repo/tar.gz/main"
+fi
+
+tar -xzf "$tmp/provider.tgz" -C "$tmp"
+src="$(find "$tmp" -maxdepth 2 -type d -name ytmusic_free | head -n1)"
+if [ -z "$src" ] || [ ! -f "$src/__init__.py" ]; then
+    echo "fetch_provider: ERROR: no ytmusic_free/__init__.py in the download" >&2
+    exit 1
+fi
+got="$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' "$src/__init__.py" | head -n1)"
+if [ "$got" != "$version" ]; then
+    echo "fetch_provider: ERROR: the download is provider ${got:-of no version}, not $version" >&2
+    exit 1
+fi
+
+mkdir -p "$dest"
+cp -a "$src/." "$dest/"
+echo "fetch_provider: installed provider $version"
+FETCHEOF
 else
     cat > "$ADDON_DIR/Dockerfile" <<'EOF'
 ARG BUILD_FROM
@@ -603,6 +659,18 @@ fetch_latest() {
     # its own by the test suite, which runs under set -u.
     echo "auto-update: cached provider $FETCHED_VERSION from ${REF:-the configured ref} ($nh)"
     rm -rf "$tmp"; return 0
+}
+
+# ma_container_id -> the running container named exactly $MA, or nothing.
+# Compares names itself rather than using docker's name filter, which matches
+# any part of a name: with both the stable and the beta server installed, the
+# filter for "..._music_assistant" also returned "..._music_assistant_beta",
+# and the two ids together never equalled the one the watcher had seen. An
+# empty $MA asks docker nothing, since it would match every container.
+ma_container_id() {
+    [ -n "${MA:-}" ] || return 0
+    docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null \
+        | awk -v n="$MA" '$2 == n { print $1; exit }'
 }
 LIBEOF
 
@@ -716,12 +784,7 @@ resolve_ma() {
     return 1
 }
 
-# The running container's id, or nothing. Never asks docker about an empty
-# name, because an empty name filter matches every container on the host.
-ma_container_id() {
-    [ -n "\$MA" ] || return 0
-    docker ps -q --no-trunc --filter name="\$MA" 2>/dev/null
-}
+# ma_container_id() comes from /watcher_lib.sh (sourced above).
 
 # The Python version the server runs, read from inside the container each time
 # the provider is installed: the server image moves to newer Pythons (3.13 to

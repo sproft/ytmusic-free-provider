@@ -87,3 +87,15 @@ fetch_latest() {
     echo "auto-update: cached provider $FETCHED_VERSION from ${REF:-the configured ref} ($nh)"
     rm -rf "$tmp"; return 0
 }
+
+# ma_container_id -> the running container named exactly $MA, or nothing.
+# Compares names itself rather than using docker's name filter, which matches
+# any part of a name: with both the stable and the beta server installed, the
+# filter for "..._music_assistant" also returned "..._music_assistant_beta",
+# and the two ids together never equalled the one the watcher had seen. An
+# empty $MA asks docker nothing, since it would match every container.
+ma_container_id() {
+    [ -n "${MA:-}" ] || return 0
+    docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null \
+        | awk -v n="$MA" '$2 == n { print $1; exit }'
+}
