@@ -201,7 +201,9 @@ def test_store_addon_version_is_the_provider_version():
     assert match, "ma_provider_watcher/config.yaml has no version line"
     assert match.group(1) == ytm.__version__, f"regenerate the package: {REGENERATE}"
     dockerfile = (STORE_ADDON / "Dockerfile").read_text(encoding="utf-8")
-    assert f'/tar.gz/v{ytm.__version__}"' in dockerfile, f"regenerate the package: {REGENERATE}"
+    assert f'ARG PROVIDER_VERSION="{ytm.__version__}"' in dockerfile, (
+        f"regenerate the package: {REGENERATE}"
+    )
 
 
 def test_repository_yaml_points_at_this_repository(manifest):

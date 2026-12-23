@@ -98,12 +98,7 @@ resolve_ma() {
     return 1
 }
 
-# The running container's id, or nothing. Never asks docker about an empty
-# name, because an empty name filter matches every container on the host.
-ma_container_id() {
-    [ -n "$MA" ] || return 0
-    docker ps -q --no-trunc --filter name="$MA" 2>/dev/null
-}
+# ma_container_id() comes from /watcher_lib.sh (sourced above).
 
 # The Python version the server runs, read from inside the container each time
 # the provider is installed: the server image moves to newer Pythons (3.13 to

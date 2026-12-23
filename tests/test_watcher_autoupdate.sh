@@ -126,5 +126,29 @@ result="$(
 )"
 assert_eq "provider_src bundled->cache, off->bundled, fetch_latest new/unchanged/changed = 0/2/0" "0 2 0" "$result"
 
+# --- ma_container_id (exact name, never an empty filter) ---
+# docker is stubbed: it lists three running containers, the stable server, its
+# beta, and something else, and records that it was called.
+DSTUB="$(mktemp -d)"
+cat > "$DSTUB/docker" <<'STUBEOF'
+#!/bin/sh
+echo called >> "$DSTUB_LOG"
+[ "$1" = ps ] || exit 1
+printf '%s\n' \
+    "aaaa1111 addon_d5369777_music_assistant_beta" \
+    "bbbb2222 addon_d5369777_music_assistant" \
+    "cccc3333 addon_core_ssh"
+STUBEOF
+chmod +x "$DSTUB/docker"
+cid(){ ( MA="$1"; PATH="$DSTUB:$PATH"; DSTUB_LOG="$DSTUB/log"; export DSTUB_LOG; . "$LIB"; ma_container_id ); }
+assert_eq "ma_container_id picks the stable server, not its beta" "bbbb2222" "$(cid addon_d5369777_music_assistant)"
+assert_eq "ma_container_id picks the beta when that is configured" "aaaa1111" "$(cid addon_d5369777_music_assistant_beta)"
+assert_eq "ma_container_id finds nothing for a prefix of a name" "" "$(cid addon_d5369777_music)"
+rm -f "$DSTUB/log"
+assert_eq "ma_container_id with an empty name returns nothing" "" "$(cid "")"
+if [ -e "$DSTUB/log" ]; then fail "ma_container_id with an empty name never calls docker"
+else pass "ma_container_id with an empty name never calls docker"; fi
+rm -rf "$DSTUB"
+
 summary
 [ "$FAIL" -gt 0 ] && exit 1 || exit 0

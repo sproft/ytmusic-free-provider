@@ -40,6 +40,7 @@ jobs:
           shellcheck --version
           shellcheck -s sh scripts/install_watcher_addon.sh
           shellcheck -s sh tests/test_install_watcher_addon.sh
+          shellcheck -s sh ma_provider_watcher/fetch_provider.sh
           shellcheck -s sh scripts/install_provider.sh
           shellcheck -s sh tests/test_install_provider.sh
           # bash syntax: the script uses bash-only features (associative
@@ -135,6 +136,67 @@ jobs:
         env:
           MA_MODELS_REQUIRED: "1"
         run: python -m pytest tests/python_integration -v
+
+  addon-image:
+    # Builds the add-on store image (ma_provider_watcher/) the way Home
+    # Assistant builds it on a user's machine, on both architectures it offers.
+    # The other jobs only compare the package's files with the installer; none
+    # of them runs its Dockerfile, so a broken download or a base image that
+    # stopped existing would otherwise surface as a failed add-on update.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build from this checkout
+        # PROVIDER_URL points fetch_provider.sh at a tarball of the commit under
+        # test, so a pull request that bumps the version builds before its tag
+        # exists. Served from the runner over --network=host; one step, so the
+        # server lives exactly as long as the build.
+        run: |
+          base="$(sed -n 's/^  ${{ matrix.arch }}: //p' ma_provider_watcher/build.yaml)"
+          test -n "$base" || { echo "no ${{ matrix.arch }} base in build.yaml" >&2; exit 1; }
+          echo "base image: $base"
+          srv="$RUNNER_TEMP/srv"
+          mkdir -p "$srv"
+          git archive --format=tar.gz --prefix=ytmusic-free-provider-ci/ -o "$srv/checkout.tgz" HEAD
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory "$srv" >/dev/null 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          sleep 1
+          docker build --network=host \
+            --build-arg BUILD_FROM="$base" \
+            --build-arg PROVIDER_URL=http://127.0.0.1:8765/checkout.tgz \
+            -t watcher-addon:ci ma_provider_watcher
+
+      - name: Assert the image has the provider and the watcher's tools
+        run: |
+          docker run --rm --entrypoint sh watcher-addon:ci -c '
+            set -e
+            test -f /provider/ytmusic_free/__init__.py
+            test -f /provider/ytmusic_free/manifest.json
+            test ! -e /fetch_provider.sh
+            for tool in docker bash curl tar jq sha256sum; do command -v "$tool"; done
+            bash -n /run.sh
+            bash -n /watcher_lib.sh
+            echo "image OK"
+          '
+
+      - name: Build the way Home Assistant does (no override)
+        # Downloads the release tag, or main while the tag is missing. Skipped
+        # on pull requests: a version bump under review exists on neither yet.
+        if: github.event_name != 'pull_request'
+        run: |
+          base="$(sed -n 's/^  ${{ matrix.arch }}: //p' ma_provider_watcher/build.yaml)"
+          docker build --build-arg BUILD_FROM="$base" -t watcher-addon:ha ma_provider_watcher
 
   docker-lint-and-test:
     runs-on: ubuntu-latest
