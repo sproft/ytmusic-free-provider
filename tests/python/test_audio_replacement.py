@@ -902,8 +902,13 @@ def test_toggling_the_option_clears_the_cached_lists(provider, stored, enabled, 
     cache.get = AsyncMock(return_value=stored)
     cache.set = AsyncMock()
     cache.delete = AsyncMock()
+    cache.clear = AsyncMock()
+    provider.instance_id = "ytmusic_free--test"
     provider.mass = types.SimpleNamespace(cache=cache)
 
     asyncio.run(provider._apply_metadata_locale())
 
     assert cache.delete.await_count == int(cleared)
+    assert cache.clear.await_count == int(cleared)
+    if cleared:
+        cache.clear.assert_awaited_once_with(provider_filter="ytmusic_free--test://")

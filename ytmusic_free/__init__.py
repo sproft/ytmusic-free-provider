@@ -2087,6 +2087,12 @@ class YoutubeMusicFreeProvider(MusicProvider):
         mixes and playlists hold, so it is part of the same entry. It is only
         appended when on, which keeps entries written before it existed valid.
         One entry rather than two, because clearing the cache removes both.
+
+        Music Assistant 2.11 also keeps each assembled listing (a playlist's
+        tracks) for 15 minutes, filed under the container's uri rather than this
+        instance, so those are cleared separately. First, because the second
+        call removes the entry above: when either fails, the next load retries.
+        Before 2.11 there is nothing to match.
         """
         current = f"{self._language}:{self._location}"
         if self._prefer_official_audio:
@@ -2096,6 +2102,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
             stored = await cache.get(METADATA_LOCALE_CACHE_KEY, provider=self.instance_id)
             previous = stored or f"{DEFAULT_LANGUAGE}:"
             if previous != current:
+                await cache.clear(provider_filter=f"{self.instance_id}://")
                 await cache.delete(None, provider=self.instance_id)
                 self.logger.info(
                     "Metadata language, location or official audio setting changed from "
