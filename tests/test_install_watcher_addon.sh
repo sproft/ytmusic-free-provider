@@ -257,8 +257,10 @@ make_tarball() {
     fi
     tar -czf "$FPT/srv/$1.tgz" -C "$FPT/build/$1" ytmusic-free-provider-x
 }
-# The stub serves $FPT/srv/<last path segment of the URL>.tgz, or fails like a
-# 404 under curl -f. It records every URL it was asked for.
+# The stub acts like curl without -f under -w '%{http_code}': for the URL's
+# last path segment NAME it serves $FPT/srv/NAME.tgz with 200, answers the
+# status in $FPT/srv/NAME.status if there is one, and 404 otherwise. It records
+# every URL it was asked for.
 cat > "$FPT/bin/curl" <<'STUBEOF'
 #!/bin/sh
 out=""; url=""
@@ -270,9 +272,14 @@ while [ $# -gt 0 ]; do
     shift
 done
 printf '%s\n' "$url" >> "$FPT/urls"
-f="$FPT/srv/${url##*/}.tgz"
-[ -f "$f" ] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
-cp "$f" "$out"
+name="${url##*/}"
+if [ -f "$FPT/srv/$name.status" ]; then
+    echo "error page" > "$out"; cat "$FPT/srv/$name.status"
+elif [ -f "$FPT/srv/$name.tgz" ]; then
+    cp "$FPT/srv/$name.tgz" "$out"; printf 200
+else
+    echo "404: Not Found" > "$out"; printf 404
+fi
 STUBEOF
 chmod +x "$FPT/bin/curl"
 run_fetch() {
@@ -281,7 +288,7 @@ run_fetch() {
     fp_out="$(DEST="$FPT/dest" PATH="$FPT/bin:$PATH" sh "$FP" "$@" 2>&1)"; fp_rc=$?
 }
 
-rm -f "$FPT/srv/"*.tgz
+rm -f "$FPT/srv/"*
 make_tarball v1.6.0 1.6.0
 make_tarball main 1.7.0
 run_fetch 1.6.0 sproft/ytmusic-free-provider
@@ -290,14 +297,14 @@ assert_eq "fetch_provider copies the provider" "__version__ = \"1.6.0\"" "$(cat 
 assert_eq "fetch_provider asks for the tag only, when it exists" \
     "https://codeload.github.com/sproft/ytmusic-free-provider/tar.gz/v1.6.0" "$(cat "$FPT/urls" 2>/dev/null)"
 
-rm -f "$FPT/srv/"*.tgz
+rm -f "$FPT/srv/"*
 make_tarball main 1.6.0
 run_fetch 1.6.0 sproft/ytmusic-free-provider
 assert_eq "fetch_provider falls back to main while the tag is missing" "0" "$fp_rc"
 assert_contains "the fallback says why" "trying main" "$fp_out"
 assert_eq "the fallback installs main's provider" "__version__ = \"1.6.0\"" "$(cat "$FPT/dest/__init__.py" 2>/dev/null)"
 
-rm -f "$FPT/srv/"*.tgz
+rm -f "$FPT/srv/"*
 make_tarball main 1.7.0
 run_fetch 1.6.0 sproft/ytmusic-free-provider
 if [ "$fp_rc" -ne 0 ]; then pass "fetch_provider refuses a main that moved past the version"
@@ -306,25 +313,35 @@ assert_contains "the refusal names both versions" "provider 1.7.0, not 1.6.0" "$
 if [ -e "$FPT/dest" ]; then fail "a refused download installs nothing"
 else pass "a refused download installs nothing"; fi
 
-rm -f "$FPT/srv/"*.tgz
+rm -f "$FPT/srv/"*
 make_tarball v1.6.0 1.5.0
 run_fetch 1.6.0 sproft/ytmusic-free-provider
 if [ "$fp_rc" -ne 0 ]; then pass "fetch_provider refuses a tag carrying another version"
 else fail "fetch_provider refuses a tag carrying another version" "exit code was 0"; fi
 
-rm -f "$FPT/srv/"*.tgz
+rm -f "$FPT/srv/"*
+make_tarball main 1.6.0
+printf 503 > "$FPT/srv/v1.6.0.status"
+run_fetch 1.6.0 sproft/ytmusic-free-provider
+if [ "$fp_rc" -ne 0 ]; then pass "fetch_provider fails when the tag download errors (503)"
+else fail "fetch_provider fails when the tag download errors (503)" "exit code was 0"; fi
+assert_eq "an outage on the tag never falls back to main" \
+    "https://codeload.github.com/sproft/ytmusic-free-provider/tar.gz/v1.6.0" "$(cat "$FPT/urls" 2>/dev/null)"
+assert_contains "that failure names the status" "HTTP 503" "$fp_out"
+
+rm -f "$FPT/srv/"*
 run_fetch 1.6.0 sproft/ytmusic-free-provider
 if [ "$fp_rc" -ne 0 ]; then pass "fetch_provider fails when neither tag nor main downloads"
 else fail "fetch_provider fails when neither tag nor main downloads" "exit code was 0"; fi
 
-rm -f "$FPT/srv/"*.tgz
+rm -f "$FPT/srv/"*
 make_tarball v1.6.0 none
 run_fetch 1.6.0 sproft/ytmusic-free-provider
 if [ "$fp_rc" -ne 0 ]; then pass "fetch_provider fails on a tarball without the provider"
 else fail "fetch_provider fails on a tarball without the provider" "exit code was 0"; fi
 assert_contains "that failure says what is missing" "no ytmusic_free/__init__.py" "$fp_out"
 
-rm -f "$FPT/srv/"*.tgz
+rm -f "$FPT/srv/"*
 make_tarball checkout 1.6.0
 run_fetch 1.6.0 sproft/ytmusic-free-provider "http://127.0.0.1:8000/checkout"
 assert_eq "fetch_provider takes an explicit URL (CI)" "0" "$fp_rc"

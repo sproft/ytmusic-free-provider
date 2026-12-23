@@ -21,30 +21,43 @@ dest="${DEST:-/provider/ytmusic_free}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+die() { echo "fetch_provider: ERROR: $*" >&2; exit 1; }
+
+# fetch URL -> prints the HTTP status, 000 when no response came at all. No -f,
+# so a missing tag (404) can be told apart from an outage.
 fetch() {
-    curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 "$1" -o "$tmp/provider.tgz"
+    curl -sSL --connect-timeout 10 --max-time 120 --retry 3 \
+        -w '%{http_code}' -o "$tmp/provider.tgz" "$1" || true
 }
 
 if [ -n "$url" ]; then
     echo "fetch_provider: downloading $url"
-    fetch "$url"
-elif fetch "https://codeload.github.com/$repo/tar.gz/v$version"; then
-    echo "fetch_provider: downloaded release v$version"
+    code="$(fetch "$url")"
+    [ "$code" = 200 ] || die "could not download $url (HTTP $code)"
 else
-    echo "fetch_provider: release v$version is not downloadable (tag not pushed yet?); trying main" >&2
-    fetch "https://codeload.github.com/$repo/tar.gz/main"
+    code="$(fetch "https://codeload.github.com/$repo/tar.gz/v$version")"
+    case "$code" in
+        200)
+            echo "fetch_provider: downloaded release v$version" ;;
+        404)
+            # Only a missing tag falls back. main can hold unreleased commits
+            # that still carry this version, so an outage must not land there.
+            echo "fetch_provider: release v$version is not tagged yet; trying main" >&2
+            code="$(fetch "https://codeload.github.com/$repo/tar.gz/main")"
+            [ "$code" = 200 ] || die "could not download main (HTTP $code)" ;;
+        *)
+            die "could not download release v$version (HTTP $code); try again later" ;;
+    esac
 fi
 
 tar -xzf "$tmp/provider.tgz" -C "$tmp"
 src="$(find "$tmp" -maxdepth 2 -type d -name ytmusic_free | head -n1)"
 if [ -z "$src" ] || [ ! -f "$src/__init__.py" ]; then
-    echo "fetch_provider: ERROR: no ytmusic_free/__init__.py in the download" >&2
-    exit 1
+    die "no ytmusic_free/__init__.py in the download"
 fi
 got="$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' "$src/__init__.py" | head -n1)"
 if [ "$got" != "$version" ]; then
-    echo "fetch_provider: ERROR: the download is provider ${got:-of no version}, not $version" >&2
-    exit 1
+    die "the download is provider ${got:-of no version}, not $version"
 fi
 
 mkdir -p "$dest"
