@@ -854,13 +854,17 @@ def _audio_text_key(text: str) -> str:
 
 
 def _audio_song_title(title: str) -> str:
-    """Remove generic video labels without discarding recording qualifiers.
+    """Remove generic upload labels without discarding recording qualifiers.
 
-    ``(Official Music Video)`` is presentation metadata, while ``(Live)``,
-    ``(Remix)`` and ``(Acoustic)`` identify a different recording and must stay
-    in the title used for matching.
+    ``(Official Music Video)``, ``(Lyric Video)``, ``(Official Audio)`` and
+    ``(Visualizer)`` are presentation metadata, while ``(Live)``, ``(Remix)``
+    and ``(Acoustic)`` identify a different recording and must stay in the
+    title used for matching.
     """
-    video_label = r"(?:official\s+)?(?:music\s+)?video(?:\s+(?:hd|4k))?"
+    video_label = (
+        r"(?:official\s+)?"
+        r"(?:(?:(?:music|lyrics?)\s+)?video(?:\s+(?:hd|4k))?|audio|lyrics|visuali[sz]er)"
+    )
     cleaned = re.sub(
         rf"\(\s*{video_label}\s*\)|\[\s*{video_label}\s*\]",
         "",
@@ -871,6 +875,16 @@ def _audio_song_title(title: str) -> str:
         rf"\s*[-–—|:]\s*{video_label}\s*$",
         "",
         cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+
+
+def _audio_title_without_guests(title: str) -> str:
+    """Drop a bracketed guest credit, which only some releases spell out."""
+    return re.sub(
+        r"\(\s*(?:feat|ft|featuring)\b[^()]*\)|\[\s*(?:feat|ft|featuring)\b[^\[\]]*\]",
+        "",
+        title,
         flags=re.IGNORECASE,
     ).strip()
 
@@ -2471,21 +2485,23 @@ class YoutubeMusicFreeProvider(MusicProvider):
 
         try:
             candidates = await self._search_songs_for_audio(f"{first_artist} {title}")
-        except Exception as err:  # noqa: BLE001 - drop only this item
+        except Exception as err:  # noqa: BLE001 - affects only this item
             self.logger.debug("ATV search failed for %s: %s", original_id, err)
             return None, False
 
         eligible: list[dict[str, Any]] = []
-        title_key = _audio_text_key(title)
+        full_key = _audio_text_key(title)
+        title_key = _audio_text_key(_audio_title_without_guests(title))
         for candidate in (candidates or [])[:AUDIO_REPLACEMENT_SEARCH_LIMIT]:
             if not isinstance(candidate, dict):
                 continue
             candidate_id = str(candidate.get("videoId") or "")
+            candidate_title = _audio_song_title(candidate.get("title") or "")
             if (
                 not candidate_id
                 or candidate_id == original_id
                 or candidate.get("isAvailable") is False
-                or _audio_text_key(_audio_song_title(candidate.get("title") or ""))
+                or _audio_text_key(_audio_title_without_guests(candidate_title))
                 != title_key
             ):
                 continue
@@ -2500,10 +2516,17 @@ class YoutubeMusicFreeProvider(MusicProvider):
             eligible.append(candidate)
             if len(eligible) >= AUDIO_REPLACEMENT_VERIFY_LIMIT:
                 break
+        # The version with a guest can be a separate release, so one that
+        # credits the same guests goes first. The sort is stable, so search
+        # order still decides between equals.
+        eligible.sort(
+            key=lambda item: _audio_text_key(_audio_song_title(item.get("title") or ""))
+            != full_key
+        )
 
         # Each verification costs at most one watch-queue read and the
         # candidates are independent, so they run concurrently. gather
-        # preserves the search order, so the first verified candidate in
+        # preserves the order above, so the first verified candidate in
         # that order still wins, exactly as the serial early-exit did.
         for verified, error in await asyncio.gather(
             *(self._verified_atv_candidate(candidate) for candidate in eligible)
@@ -2516,19 +2539,59 @@ class YoutubeMusicFreeProvider(MusicProvider):
     async def _resolve_preferred_audio_persisted(
         self, video_id: str, track_obj: dict[str, Any]
     ) -> tuple[dict[str, Any] | None, bool]:
-        """Consult Music Assistant's cache before resolving, and fill it after."""
-        hit, value = await self._read_persisted_atv(video_id)
-        if hit:
-            return value, True
-        resolved, cacheable = await self._resolve_preferred_audio_uncached(track_obj)
+        """Consult Music Assistant's cache before resolving, and fill both after."""
+        hit, resolved = await self._read_persisted_atv(video_id)
+        cacheable = True
+        if not hit:
+            resolved, cacheable = await self._resolve_preferred_audio_uncached(track_obj)
+            if cacheable:
+                await self._persist_atv(video_id, resolved)
         if cacheable:
-            await self._persist_atv(video_id, resolved)
+            self._cache_audio_replacement(video_id, resolved)
         return resolved, cacheable
+
+    async def _recheck_no_match(
+        self, video_id: str, track_obj: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Try an item's own type and counterpart before accepting "no match".
+
+        Results are remembered by video id alone, but the same video can carry
+        its official audio in one list and not in another: a mix names the
+        counterpart, a long editorial playlist only does for its first tracks.
+        Usually free, since a complete typed counterpart needs no request.
+        """
+        if track_obj.get("videoType") == VIDEO_TYPE_ATV:
+            verified, error = await self._verified_atv_candidate(
+                track_obj, allow_unavailable=True
+            )
+        elif isinstance(counterpart := track_obj.get("counterpart"), dict):
+            verified, error = await self._verified_atv_candidate(counterpart)
+        else:
+            return None, True
+        if verified is not None:
+            self._cache_audio_replacement(video_id, verified)
+            await self._persist_atv(video_id, verified)
+        return verified, not error
+
+    def _forget_inflight_audio(
+        self, video_id: str, task: asyncio.Task[tuple[dict[str, Any] | None, bool]]
+    ) -> None:
+        """Retire a finished lookup, whether or not anyone still waits for it."""
+        if self._audio_replacement_inflight.get(video_id) is task:
+            self._audio_replacement_inflight.pop(video_id, None)
+        if not task.cancelled():
+            task.exception()  # mark it retrieved; a waiter has already logged it
 
     async def _resolve_preferred_audio(
         self, track_obj: dict[str, Any]
     ) -> dict[str, Any] | None:
-        """Resolve one item with caching and duplicate in-flight coalescing."""
+        """Resolve one item with caching and duplicate in-flight coalescing.
+
+        ``None`` means it is known to have no official audio. When a lookup
+        failed that is not known, so the item comes back unchanged: the list it
+        belongs to is cached for hours, and a brief outage or rate limit must
+        not leave it short for that long.
+        """
         # Podcasts are a separate media domain, and the user's own uploads are not
         # music videos. If one turns up in a watch queue, leave it as it is rather
         # than treating it as a failed music replacement.
@@ -2543,36 +2606,40 @@ class YoutubeMusicFreeProvider(MusicProvider):
 
         self._ensure_audio_replacement_state()
         hit, cached = self._get_cached_audio_replacement(video_id)
-        if hit:
+        if hit and cached is not None:
             return cached
 
-        task = self._audio_replacement_inflight.get(video_id)
-        owner = task is None
-        if task is None:
-            task = asyncio.create_task(
-                self._resolve_preferred_audio_persisted(video_id, dict(track_obj))
-            )
-            self._audio_replacement_inflight[video_id] = task
         try:
-            resolved, cacheable = await task
+            resolved, known = None, True
+            if not hit:
+                task = self._audio_replacement_inflight.get(video_id)
+                if task is None:
+                    task = asyncio.create_task(
+                        self._resolve_preferred_audio_persisted(video_id, dict(track_obj))
+                    )
+                    self._audio_replacement_inflight[video_id] = task
+                    task.add_done_callback(partial(self._forget_inflight_audio, video_id))
+                # Shielded: another list may be waiting on the same lookup, and
+                # cancelling this one must not cancel it for both.
+                resolved, known = await asyncio.shield(task)
+            if resolved is None and known:
+                resolved, known = await self._recheck_no_match(video_id, track_obj)
         except Exception as err:  # noqa: BLE001 - never fail the whole result set
             self.logger.debug("ATV resolution failed for %s: %s", video_id, err)
-            return None
-        finally:
-            if owner and self._audio_replacement_inflight.get(video_id) is task:
-                self._audio_replacement_inflight.pop(video_id, None)
+            return dict(track_obj)
 
-        if cacheable:
-            self._cache_audio_replacement(video_id, resolved)
-        return dict(resolved) if resolved is not None else None
+        if resolved is not None:
+            return dict(resolved)
+        return None if known else dict(track_obj)
 
     async def _resolve_preferred_audio_batch(
         self, items: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
         """Swap raw tracks for their official audio, in order and without repeats.
 
-        Tracks without a confident match are left out. Deduplicated after the
-        swap, because a song and its music video commonly converge on one id.
+        Tracks without a confident match are left out, and ones whose lookup
+        failed are kept as they are. Deduplicated after the swap, because a song
+        and its music video commonly converge on one id.
         """
         items = [item for item in items or [] if isinstance(item, dict)]
         if not items:
@@ -3586,9 +3653,6 @@ class YoutubeMusicFreeProvider(MusicProvider):
             return []
         if prov_playlist_id == UPLOADS_PLAYLIST_ID:
             return await self._get_uploads_playlist_tracks()
-        prefer_atv = self._prefer_official_audio and _is_editorial_playlist_id(
-            prov_playlist_id
-        )
         # Only ids that nothing else will answer for go to the radio endpoint
         # first. Editorial RDCLAK5uy_ playlists are deliberately excluded: the
         # watch endpoint does answer for them, so routing them here looked
@@ -3598,13 +3662,19 @@ class YoutubeMusicFreeProvider(MusicProvider):
         # available for anything RD-prefixed that reads as an ordinary
         # playlist after all.
         watch_first = _is_watch_only_playlist_id(prov_playlist_id)
+        # A mix is normally swapped on the radio endpoint, so for one this only
+        # matters when that endpoint failed and the fallbacks below answer.
+        prefer_atv = self._prefer_official_audio and (
+            watch_first or _is_editorial_playlist_id(prov_playlist_id)
+        )
         if watch_first:
             radio_tracks = await self._get_radio_playlist_tracks(prov_playlist_id)
             if radio_tracks is not None:
                 return radio_tracks
         try:
             watch_hints: dict[str, dict[str, Any]] = {}
-            if prefer_atv:
+            # No hints for a mix: they come from the endpoint that just failed.
+            if prefer_atv and not watch_first:
                 playlist_obj, watch_hints = await asyncio.gather(
                     asyncio.to_thread(
                         self._ytmusic.get_playlist, prov_playlist_id, limit=None
