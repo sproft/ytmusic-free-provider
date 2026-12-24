@@ -1644,6 +1644,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
     # Anonymous English client for the filtered searches a localized client
     # cannot answer, see _text_search. Created on first use.
     _ytmusic_english = None
+    # Anonymous client in the configured locale for the official-audio lookups
+    # of a signed-in instance, see _catalog_client. Created on first use.
+    _ytmusic_catalog = None
     # Set from the installed yt-dlp version the first time a stream is
     # resolved. Defaults to True so the pre-roll wait is on unless a version we
     # know to be wrong about it is detected: the guard exists to suppress one
@@ -1779,6 +1782,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
         # _build_auth_headers both read the locale.
         self._language, self._location = await asyncio.to_thread(self._configured_locale)
         self._ytmusic_english = None
+        self._ytmusic_catalog = None
         await self._apply_metadata_locale()
 
         self._load_ai_filter_config()
@@ -2275,6 +2279,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 AUDIO_REPLACEMENT_CONCURRENCY
             )
             self._audio_replacement_inflight = {}
+            self._ytmusic_catalog_lock = asyncio.Lock()
 
     def _get_cached_audio_replacement(
         self, video_id: str
@@ -2413,6 +2418,21 @@ class YoutubeMusicFreeProvider(MusicProvider):
             return None, False
         return merged, False
 
+    async def _catalog_client(self) -> Any:
+        """Return an anonymous client for looking a song up in the catalog.
+
+        YouTube ranks the Songs tab per account, and for a signed-in one the
+        song asked for by artist and title is often not among the results at
+        all, while anonymously it comes first. A catalog lookup needs no
+        account, so this also keeps hundreds of requests off the cookie.
+        """
+        if not self._authenticated:
+            return self._ytmusic
+        async with self._ytmusic_catalog_lock:
+            if self._ytmusic_catalog is None:
+                self._ytmusic_catalog = await self._atv_request(self._create_ytmusic_client)
+        return self._ytmusic_catalog
+
     async def _search_songs_for_audio(self, query: str) -> list[dict[str, Any]]:
         """Search the Songs tab, in English when a localized client finds nothing.
 
@@ -2420,8 +2440,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
         ships answers filtered searches with nothing in other languages, which
         here would read as "no official audio exists" (issue #111).
         """
+        client = await self._catalog_client()
         results = await self._atv_request(
-            self._ytmusic.search,
+            client.search,
             query,
             filter="songs",
             limit=AUDIO_REPLACEMENT_SEARCH_LIMIT,

@@ -1130,3 +1130,32 @@ def test_a_mix_is_still_swapped_when_the_watch_endpoint_fails(provider, readable
     tracks = asyncio.run(provider.get_playlist_tracks("RDvideo000001"))
 
     assert [track.item_id for track in tracks] == ["audio000001"]
+
+
+def test_a_signed_in_instance_searches_the_catalog_anonymously(provider):
+    """Signed in, the Songs tab often leaves out the very song asked for."""
+    provider._authenticated = True
+    provider._ytmusic = MagicMock()
+    anonymous = MagicMock()
+    anonymous.search.side_effect = lambda query, **kwargs: [
+        _audio("audio-" + query[-1], title=f"Song {query[-1]}")
+    ]
+    provider._create_ytmusic_client = MagicMock(return_value=anonymous)
+
+    resolved = asyncio.run(
+        provider._resolve_preferred_audio_batch(
+            [_track(f"video{n}", title=f"Song {n}") for n in range(5)]
+        )
+    )
+
+    assert [item["videoId"] for item in resolved] == [f"audio-{n}" for n in range(5)]
+    provider._ytmusic.search.assert_not_called()
+    provider._create_ytmusic_client.assert_called_once_with()  # shared, and no cookie
+
+
+def test_an_unusable_anonymous_client_keeps_the_tracks(provider):
+    provider._authenticated = True
+    provider._ytmusic = MagicMock()
+    provider._create_ytmusic_client = MagicMock(side_effect=RuntimeError("offline"))
+
+    assert asyncio.run(provider._resolve_preferred_audio_batch([_track()])) == [_track()]
