@@ -79,6 +79,12 @@ def test_title_matching_removes_only_video_labels():
     "label",
     [
         "(Official Video)",
+        "(Official HD Video)",
+        "(Official 4K Music Video)",
+        "[HD Official Video]",
+        "(HD Video)",
+        "(Official Video HD)",
+        "(Official Audio HQ)",
         "(Official Audio)",
         "[Audio]",
         "(Lyric Video)",
@@ -94,7 +100,7 @@ def test_upload_labels_are_not_part_of_the_title(label):
 
 
 @pytest.mark.parametrize(
-    "title", ["Song (Live Video)", "Song (Audio Remix)", "Lyrics", "Song (Live at Audio)"]
+    "title", ["Song (Live Video)", "Song (HD Remix)", "Song (Audio Remix)", "Lyrics", "Song (Live at Audio)"]
 )
 def test_titles_that_only_resemble_a_label_are_kept(title):
     assert ytm._audio_song_title(title) == title
@@ -108,6 +114,11 @@ def test_titles_that_only_resemble_a_label_are_kept(title):
         ("Song (feat. Guest) (Live)", "Song (feat. Guest)", False),
         ("Song", "Song (feat. Guest) [Remix]", False),
         ("Song (Feather)", "Song", False),
+        # Two different credits are two different recordings.
+        ("Song (feat. A)", "Song (feat. B)", False),
+        ("Song (feat. A)", "Song (feat. A & B)", False),
+        ("Song (feat. A & B)", "Song [ft. B, A]", True),
+        ("Song (featuring Zoë and B)", "Song (feat. Zoe & B)", True),
     ],
 )
 def test_a_guest_credit_does_not_prevent_a_match(provider, source, candidate, matches):
@@ -117,7 +128,7 @@ def test_a_guest_credit_does_not_prevent_a_match(provider, source, candidate, ma
 
     resolved = asyncio.run(provider._resolve_preferred_audio(_track(title=source)))
 
-    assert (resolved is not None) is matches
+    assert (resolved["videoId"] == "audio000001") is matches
 
 
 def test_the_release_with_the_same_guest_credit_wins(provider):
@@ -172,7 +183,7 @@ def test_unrelated_first_queue_entry_does_not_verify_the_candidate(provider):
     client.search.return_value = []
     provider._ytmusic = client
 
-    assert asyncio.run(provider._resolve_preferred_audio(original)) is None
+    assert asyncio.run(provider._resolve_preferred_audio(original)) == original
 
 
 def test_typed_and_untyped_atv_counterparts_are_preferred(provider):
@@ -271,7 +282,7 @@ def test_only_five_matching_candidates_are_examined(provider):
     client.get_watch_playlist.return_value = {"tracks": []}
     provider._ytmusic = client
 
-    assert asyncio.run(provider._resolve_preferred_audio(_track())) is None
+    assert asyncio.run(provider._resolve_preferred_audio(_track())) == _track()
     assert client.get_watch_playlist.call_count == ytm.AUDIO_REPLACEMENT_VERIFY_LIMIT
 
 
@@ -289,8 +300,8 @@ def test_positive_and_confirmed_negative_resolutions_are_cached(provider):
     provider._audio_replacement_cache.clear()
     client.search.reset_mock()
     client.search.return_value = []
-    assert asyncio.run(provider._resolve_preferred_audio(original)) is None
-    assert asyncio.run(provider._resolve_preferred_audio(original)) is None
+    assert asyncio.run(provider._resolve_preferred_audio(original)) == original
+    assert asyncio.run(provider._resolve_preferred_audio(original)) == original
     assert client.search.call_count == 1
 
 
@@ -383,7 +394,7 @@ def test_resolution_concurrency_is_bounded(provider):
     provider._ytmusic = client
     items = [_track(f"video{i:06d}") for i in range(12)]
 
-    assert asyncio.run(provider._resolve_preferred_audio_batch(items)) == []
+    assert asyncio.run(provider._resolve_preferred_audio_batch(items)) == items
     assert maximum == ytm.AUDIO_REPLACEMENT_CONCURRENCY
 
 
@@ -411,7 +422,7 @@ def test_one_tracks_candidates_are_verified_concurrently(provider):
     client.get_watch_playlist.side_effect = _watch
     provider._ytmusic = client
 
-    assert asyncio.run(provider._resolve_preferred_audio(_track())) is None
+    assert asyncio.run(provider._resolve_preferred_audio(_track())) == _track()
     assert maximum == ytm.AUDIO_REPLACEMENT_VERIFY_LIMIT
 
 
@@ -439,7 +450,7 @@ def test_original_and_counterpart_lookups_overlap(provider):
         video_type=None, counterpart=_audio("counterpart1", video_type=None)
     )
 
-    assert asyncio.run(provider._resolve_preferred_audio(original)) is None
+    assert asyncio.run(provider._resolve_preferred_audio(original)) == original
     assert maximum == 2
 
 
@@ -549,28 +560,23 @@ def test_mix_replacement_deduplicates_and_reindexes_positions(provider):
 
     tracks = asyncio.run(provider._get_radio_playlist_tracks("RDmix"))
 
-    assert [track.item_id for track in tracks] == ["audio000001"]
-    assert [track.position for track in tracks] == [1]
+    assert [track.item_id for track in tracks] == ["audio000001", "video000003"]
+    assert [track.position for track in tracks] == [1, 2]
     assert tracks[0].duration == 61
 
 
-def test_mix_with_only_unmatched_items_does_not_reintroduce_them_via_fallback(provider):
+def test_a_mix_without_any_match_keeps_its_videos(provider):
     client = MagicMock()
     client.get_watch_playlist.return_value = {
-        "tracks": [_track("video000001", title="No Album Audio")]
+        "tracks": [_track("video000001"), _track("video000002")]
     }
     client.search.return_value = []
-    client.get_playlist.side_effect = AssertionError("successful watch result is authoritative")
     provider._ytmusic = client
-    provider._get_playlist_tracks_via_ytdlp = MagicMock(
-        side_effect=AssertionError("yt-dlp must not reintroduce the video")
-    )
 
     tracks = asyncio.run(provider.get_playlist_tracks("RDvideo000001"))
 
-    assert tracks == []
+    assert [track.item_id for track in tracks] == ["video000001", "video000002"]
     client.get_playlist.assert_not_called()
-    provider._get_playlist_tracks_via_ytdlp.assert_not_called()
 
 
 def test_similar_tracks_use_replacement_metadata(provider):
@@ -607,7 +613,7 @@ def test_ordinary_playlist_does_not_replace_music_videos(provider):
     client.get_watch_playlist.assert_not_called()
 
 
-def test_featured_editorial_playlist_replaces_drops_and_reindexes(provider):
+def test_featured_editorial_playlist_replaces_deduplicates_and_reindexes(provider):
     first_audio = _audio(
         "audio000001",
         duration="1:01",
@@ -645,9 +651,13 @@ def test_featured_editorial_playlist_replaces_drops_and_reindexes(provider):
         )
     )
 
-    assert [track.item_id for track in tracks] == ["audio000001", "audio000002"]
-    assert [track.position for track in tracks] == [1, 2]
-    assert [track.duration for track in tracks] == [61, 42]
+    assert [track.item_id for track in tracks] == [
+        "audio000001",
+        "audio000002",
+        "video000003",
+    ]
+    assert [track.position for track in tracks] == [1, 2, 3]
+    assert [track.duration for track in tracks][:2] == [61, 42]
     assert tracks[0].album.item_id == "album-audio"
     client.get_playlist.assert_called_once()
 
@@ -701,7 +711,7 @@ def test_editorial_watch_hints_supply_counterparts_without_search(provider):
 
     tracks = asyncio.run(provider.get_playlist_tracks(EDITORIAL))
 
-    assert [track.item_id for track in tracks] == ["audio000001"]
+    assert [track.item_id for track in tracks] == ["audio000001", "video000002"]
     # Only the track without a hint fell back to the Songs search.
     assert client.search.call_count == 1
     client.get_watch_playlist.assert_called_once()
@@ -757,7 +767,7 @@ def test_requests_not_tracks_are_bounded(provider):
     provider._ytmusic = client
     items = [_track(f"video{i:06d}") for i in range(6)]
 
-    assert asyncio.run(provider._resolve_preferred_audio_batch(items)) == []
+    assert asyncio.run(provider._resolve_preferred_audio_batch(items)) == items
     # 6 tracks x 5 candidates = 30 lookups, never more than the ceiling at once.
     assert maximum == ytm.AUDIO_REPLACEMENT_CONCURRENCY
 
@@ -805,9 +815,9 @@ def test_persisted_negative_is_honoured(provider):
     client.search.return_value = []
     provider._ytmusic = client
 
-    assert asyncio.run(provider._resolve_preferred_audio(_track())) is None
+    assert asyncio.run(provider._resolve_preferred_audio(_track())) == _track()
     provider._audio_replacement_cache.clear()
-    assert asyncio.run(provider._resolve_preferred_audio(_track())) is None
+    assert asyncio.run(provider._resolve_preferred_audio(_track())) == _track()
     assert client.search.call_count == 1
     assert list(cache.store.values())[0][0] == {"atv": None}
 
@@ -985,8 +995,8 @@ def _search_failing_for(artist):
 
 
 @pytest.mark.parametrize("source", ["mix", "editorial", "similar"])
-def test_a_failed_lookup_keeps_its_track_in_the_list(provider, source):
-    """The list is cached for hours, so an outage must not shorten it."""
+def test_tracks_without_official_audio_stay_in_the_list(provider, source):
+    """Neither a failed lookup nor a confirmed miss shortens a list."""
     tracks_raw = [
         _track("video000001"),
         _track("video000002", title="Limited", artist="Unlucky"),
@@ -1004,8 +1014,7 @@ def test_a_failed_lookup_keeps_its_track_in_the_list(provider, source):
         playlist_id = EDITORIAL if source == "editorial" else "RDvideo000001"
         tracks = asyncio.run(provider.get_playlist_tracks(playlist_id))
 
-    # Swapped, kept because its lookup failed, left out as a confirmed miss.
-    assert [track.item_id for track in tracks] == ["audio000001", "video000002"]
+    assert [track.item_id for track in tracks] == ["audio000001", "video000002", "video000003"]
 
 
 def test_an_unexpected_resolver_error_keeps_the_track(provider):
@@ -1024,8 +1033,8 @@ def test_a_cached_no_match_does_not_hide_a_mixs_counterpart(provider, restarted)
     client.get_watch_playlist.return_value = {"tracks": []}
     client.search.return_value = []
     provider._ytmusic = client
-    provider._get_playlist_tracks_via_ytdlp = AsyncMock(return_value=[])
-    assert asyncio.run(provider.get_playlist_tracks(EDITORIAL)) == []
+    tracks = asyncio.run(provider.get_playlist_tracks(EDITORIAL))
+    assert [track.item_id for track in tracks] == ["video000001"]
     assert cache.store["atv.video000001"][0] == {"atv": None}
     if restarted:
         provider._audio_replacement_cache.clear()
@@ -1048,7 +1057,7 @@ def test_a_failed_counterpart_check_after_a_cached_no_match_keeps_the_track(prov
     client = MagicMock()
     client.search.return_value = []
     provider._ytmusic = client
-    assert asyncio.run(provider._resolve_preferred_audio(_track())) is None
+    assert asyncio.run(provider._resolve_preferred_audio(_track())) == _track()
 
     client.get_watch_playlist.side_effect = RuntimeError("rate limited")
     item = _track(counterpart=_audio(video_type=None))
@@ -1077,7 +1086,7 @@ def test_joining_a_lookup_without_the_counterpart_still_uses_it(provider):
         return await asyncio.gather(plain, informed)
 
     plain, informed = asyncio.run(_run())
-    assert plain is None
+    assert plain == _track()
     assert informed["videoId"] == "audio000001"
     assert client.search.call_count == 1
 
@@ -1159,3 +1168,53 @@ def test_an_unusable_anonymous_client_keeps_the_tracks(provider):
     provider._create_ytmusic_client = MagicMock(side_effect=RuntimeError("offline"))
 
     assert asyncio.run(provider._resolve_preferred_audio_batch([_track()])) == [_track()]
+
+
+def test_raw_ytdlp_titles_neither_empty_a_mix_nor_poison_the_cache(provider):
+    """yt-dlp names the artist in the title, which never equals the catalog title."""
+    cache = _with_cache(provider)
+    client = MagicMock()
+    client.get_watch_playlist.side_effect = RuntimeError("queue unavailable")
+    client.get_playlist.side_effect = KeyError("contents")
+    client.search.return_value = [_audio(title="Africa", artist="TOTO")]
+    provider._ytmusic = client
+    ydl = MagicMock()
+    ydl.__enter__.return_value.extract_info.return_value = {
+        "entries": [
+            {
+                "id": "video000001",
+                "title": "Toto - Africa (Official HD Video)",
+                "uploader": "TOTO",
+                "duration": 272,
+            }
+        ]
+    }
+    provider._yt_dlp_module = types.SimpleNamespace(YoutubeDL=lambda opts: ydl)
+
+    tracks = asyncio.run(provider.get_playlist_tracks("RDvideo000001"))
+
+    assert [(t.item_id, t.position, t.duration) for t in tracks] == [("video000001", 1, 272)]
+    client.search.assert_called_once()
+    assert cache.store.get("atv.video000001") is None
+    assert "video000001" not in provider._audio_replacement_cache
+
+    clean = _track(title="Africa", artist="TOTO")
+    assert asyncio.run(provider._resolve_preferred_audio(clean))["videoId"] == "audio000001"
+
+
+def test_a_catalog_title_does_not_join_a_raw_titles_lookup(provider):
+    client = MagicMock()
+    client.search.return_value = [_audio(title="Africa", artist="TOTO")]
+    provider._ytmusic = client
+
+    async def _run():
+        return await asyncio.gather(
+            provider._resolve_preferred_audio(
+                _track(title="Toto - Africa", artist="TOTO"), raw_title=True
+            ),
+            provider._resolve_preferred_audio(_track(title="Africa", artist="TOTO")),
+        )
+
+    raw, clean = asyncio.run(_run())
+    assert raw["videoId"] == "video000001"
+    assert clean["videoId"] == "audio000001"
