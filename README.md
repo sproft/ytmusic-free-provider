@@ -272,6 +272,7 @@ Adding a track to your library in Music Assistant already likes it on YouTube Mu
 | Cookie retry when YouTube's bot check blocks playback (opt-in) | ❌ | ✅ |
 | Multiple accounts side by side | ✅ | ✅ |
 | Metadata language and location ([details](#language-and-location)) | ✅ | ✅ |
+| Official audio instead of music videos in mixes and radio (opt-in, [details](#preferring-official-audio-over-music-videos)) | ✅ | ✅ |
 | Podcasts: search, browse a show, play episodes | ✅ | ✅ |
 | Podcast library sync (subscribed shows) | ❌ | ✅ |
 
@@ -350,6 +351,16 @@ when you save the song to your library or a playlist and replays trimmed every
 time. The trimmed length is reflected in the duration/progress bar, and a `[start–end]`
 label is shown so trimmed entries are easy to spot. (The spec is ignored for
 playlist links.)
+
+### Preferring official audio over music videos
+
+YouTube Music's mixes, song radio and editorial playlists often pick a song's music video, with its intros, skits and sound effects, over the album recording. Turn on **Prefer official audio over music videos** in the provider settings to swap those for the official audio track. It is off by default and works with or without a cookie.
+
+- **Scope:** mixes, song radio (similar tracks) and YouTube Music's own editorial playlists. Search results, your library and every other playlist are left as they are, so live recordings and uploads stay findable.
+- The provider uses the audio counterpart YouTube lists for a video where there is one. Otherwise it searches the official catalog, without your account because YouTube ranks results differently for a signed-in one, and accepts only a result with the same title and a matching artist. Labels such as `(Official Music Video)`, `(Official HD Video)` or `(Lyric Video)` are ignored, and so is a guest credit such as `(feat. X)` that only one of the two titles has. `(Live)`, `(Remix)` or `(Acoustic)` have to match, and so do guest credits when both titles have one, since those are different recordings.
+- **A track with no confident match is kept as it is**, so some videos can remain, mostly live recordings and uploads. The same goes for a track whose lookup fails, for example while YouTube is limiting requests, and for podcast episodes and your own uploads. A list only gets shorter when several of its entries turn out to be the same song.
+- It costs extra YouTube requests per track, at most 8 at a time, so these lists load more slowly the first time. Results are remembered for a day.
+- Changing the setting clears this provider's cached lookups, so it takes effect right away. Background: [#124](https://github.com/sproft/ytmusic-free-provider/issues/124).
 
 ### Filtering out AI-generated music
 
