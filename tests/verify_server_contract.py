@@ -289,7 +289,7 @@ def check_cache_contract() -> None:
 
     _apply_metadata_locale swallows every failure so a cache problem never stops
     a load, which also means a renamed parameter would quietly stop it clearing
-    the cache after a language change. These are the exact calls it makes.
+    the cache after a settings change. These are the exact calls it makes.
     """
     from music_assistant.controllers.cache import CacheController
 
@@ -300,6 +300,7 @@ def check_cache_contract() -> None:
             {"expiration": 1, "provider": "ytmusic_free--contract", "persistent": True},
         ),
         "delete": ((None,), {"provider": "ytmusic_free--contract"}),
+        "clear": ((), {"provider_filter": "ytmusic_free--contract://"}),
     }
     for name, (args, kwargs) in calls.items():
         try:

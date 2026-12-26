@@ -219,6 +219,7 @@ def _cache(stored):
     cache.get = AsyncMock(return_value=stored)
     cache.set = AsyncMock()
     cache.delete = AsyncMock()
+    cache.clear = AsyncMock()
     return cache
 
 
@@ -248,6 +249,8 @@ def test_a_changed_locale_clears_the_instances_cache(provider, stored, language,
     cache = _apply(provider, stored, language, location)
 
     cache.delete.assert_awaited_once_with(None, provider=INSTANCE_ID)
+    # Music Assistant 2.11 files assembled listings under "<instance>://...".
+    cache.clear.assert_awaited_once_with(provider_filter=f"{INSTANCE_ID}://")
     assert cache.set.await_args.args == (ytm.METADATA_LOCALE_CACHE_KEY, f"{language}:{location}")
 
 
@@ -255,7 +258,20 @@ def test_an_unchanged_locale_leaves_the_cache_alone(provider):
     cache = _apply(provider, "ja:JP", "ja", "JP")
 
     cache.delete.assert_not_called()
+    cache.clear.assert_not_called()
     cache.set.assert_not_called()
+
+
+def test_a_failed_listing_clear_is_retried_on_the_next_load(provider):
+    """The stored locale must survive, or the next load would see no change."""
+    provider.instance_id = INSTANCE_ID
+    provider.mass = types.SimpleNamespace(cache=_cache("ja:JP"))
+    provider.mass.cache.clear.side_effect = RuntimeError("database locked")
+
+    asyncio.run(provider._apply_metadata_locale())
+
+    provider.mass.cache.delete.assert_not_called()
+    provider.mass.cache.set.assert_not_called()
 
 
 def test_a_failing_cache_never_fails_the_load(provider):
