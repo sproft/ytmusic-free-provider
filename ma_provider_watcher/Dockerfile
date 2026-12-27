@@ -7,7 +7,7 @@ RUN apk add --no-cache docker-cli bash curl tar jq
 # the release's number, and Home Assistant rebuilds the image on every update.
 # PROVIDER_URL is empty on Home Assistant; CI sets it to build from a tarball of
 # the checkout under test.
-ARG PROVIDER_VERSION="1.7.0"
+ARG PROVIDER_VERSION="1.7.1"
 ARG PROVIDER_REPO="sproft/ytmusic-free-provider"
 ARG PROVIDER_URL=""
 COPY fetch_provider.sh /fetch_provider.sh
