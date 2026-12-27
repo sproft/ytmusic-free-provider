@@ -4827,6 +4827,38 @@ def test_get_playlist_tracks_uses_ytdlp_when_ytmusicapi_is_partial(provider):
     assert seen["seed"] == "ytm_1"
 
 
+@pytest.mark.parametrize(
+    ("read", "listed"),
+    [("15", "12345"), ("121", "1213")],
+    ids=["gaps", "song-listed-twice"],
+)
+def test_a_playlist_filled_from_ytdlp_is_numbered_in_list_order(provider, read, listed):
+    """Music Assistant 2.11 sorts a playlist by position, so a wrong one moves the track.
+
+    YouTube Music and yt-dlp each number the entries they return, so after the merge
+    two tracks could share a position.
+    """
+    provider._ytmusic = MagicMock()
+    provider._ytmusic.get_playlist.return_value = {
+        "trackCount": len(listed),
+        "tracks": [
+            {"videoId": f"song_{n}", "title": n, "artists": [{"id": "UC1", "name": "A"}]}
+            for n in read
+        ],
+    }
+    ydl = MagicMock()
+    ydl.__enter__.return_value.extract_info.return_value = {
+        "entries": [{"id": f"song_{n}", "title": n, "uploader": "A"} for n in listed]
+    }
+    provider._yt_dlp_module = types.SimpleNamespace(YoutubeDL=lambda opts: ydl)
+
+    tracks = asyncio.run(provider.get_playlist_tracks("PLpartial"))
+
+    assert [(track.item_id, track.position) for track in tracks] == [
+        (f"song_{n}", position) for position, n in enumerate(listed, 1)
+    ]
+
+
 def test_get_playlist_tracks_keeps_ytmusicapi_when_complete(provider):
     mock = MagicMock()
     mock.get_playlist = MagicMock(

@@ -251,7 +251,8 @@ PLAYLIST_TRACKS_CACHE_TTL = 3 * 3600
 # 2: keep the requested playlist id when the detail payload omits it, and fill
 #    from yt-dlp when YouTube Music lists entries but none of them is playable
 #    (issue #103).
-PLAYLIST_CACHE_VERSION = "2"
+# 3: number the tracks in list order after a fill from yt-dlp.
+PLAYLIST_CACHE_VERSION = "3"
 
 # Catalogue metadata: an album's title, artwork and release year do not change
 # after it is published, and an artist's discography changes a few times a year
@@ -3787,9 +3788,10 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     )
                 if len(ytdlp_result) > len(result):
                     result = self._merge_playlist_track_results(result, ytdlp_result)
-            if prefer_atv:
-                for index, track in enumerate(result, 1):
-                    track.position = index
+            # Music Assistant 2.11 sorts a playlist by position. The numbers so far have
+            # holes where an entry was skipped, and repeat where yt-dlp filled gaps.
+            for index, track in enumerate(result, 1):
+                track.position = index
             await self._attach_album_years(result)
             return result
         except (MediaNotFoundError, UnplayableMediaError):
@@ -3881,7 +3883,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
         if not fallback_ids.intersection(primary_by_id):
             return fallback
 
-        merged = [primary_by_id.get(track.item_id, track) for track in fallback]
+        # Copies, because a song listed twice has a position for each of its places.
+        merged = [copy.copy(primary_by_id.get(track.item_id, track)) for track in fallback]
         merged_ids = {track.item_id for track in merged}
         merged.extend(track for track in primary if track.item_id not in merged_ids)
         return merged
