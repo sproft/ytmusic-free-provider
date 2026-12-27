@@ -789,6 +789,7 @@ def test_requests_not_tracks_are_bounded(provider):
 class _FakeCache:
     def __init__(self):
         self.store = {}
+        self.expirations = []
 
     async def get(self, key, checksum=None, default=None, **kwargs):
         value, stored_checksum = self.store.get(key, (default, None))
@@ -798,6 +799,7 @@ class _FakeCache:
 
     async def set(self, key, data, expiration=0, checksum=None, **kwargs):
         self.store[key] = (data, checksum)
+        self.expirations.append(expiration)
 
 
 def _with_cache(provider):
@@ -823,6 +825,30 @@ def test_resolution_survives_a_restart_through_the_ma_cache(provider):
     assert len(cache.store) == 1
 
 
+def test_persisted_resolutions_expire_after_one_day(provider):
+    cache = _with_cache(provider)
+    provider._ytmusic = MagicMock()
+    provider._ytmusic.search.return_value = [_audio()]
+
+    asyncio.run(provider._resolve_preferred_audio(_track()))
+
+    assert cache.expirations == [ytm.AUDIO_REPLACEMENT_CACHE_TTL]
+
+
+def test_resolutions_made_under_older_rules_are_ignored(provider, monkeypatch):
+    _with_cache(provider)
+    client = MagicMock()
+    client.search.return_value = [_audio()]
+    provider._ytmusic = client
+    asyncio.run(provider._resolve_preferred_audio(_track()))
+    provider._audio_replacement_cache.clear()  # what an update loses
+
+    monkeypatch.setattr(ytm, "ATV_RESOLUTION_CACHE_VERSION", "newer")
+    asyncio.run(provider._resolve_preferred_audio(_track()))
+
+    assert client.search.call_count == 2
+
+
 def test_an_official_track_keeps_the_details_of_its_own_list(provider):
     """A mix carries no explicit badge, so its entry must not replace the playlist's."""
     cache = _with_cache(provider)
@@ -836,6 +862,21 @@ def test_an_official_track_keeps_the_details_of_its_own_list(provider):
 
     assert [(t.item_id, t.metadata.explicit) for t in tracks] == [("audio000001", True)]
     assert cache.store == {}, "nothing was looked up, so there is nothing to remember"
+
+
+def test_unload_stops_the_lookup_threads(provider):
+    provider._ytmusic = MagicMock()
+    provider._ytmusic.search.return_value = [_audio()]
+
+    async def _run():
+        await provider._resolve_preferred_audio(_track())
+        executor = provider._audio_replacement_executor
+        await provider.unload()
+        return executor
+
+    executor = asyncio.run(_run())
+    with pytest.raises(RuntimeError, match="shutdown"):
+        executor.submit(int)
 
 
 def test_persisted_negative_is_honoured(provider):
@@ -937,6 +978,34 @@ def test_editorial_ytdlp_fallback_swaps_and_keeps_the_duration(provider):
     tracks = asyncio.run(provider.get_playlist_tracks(EDITORIAL))
 
     assert [(t.item_id, t.position, t.duration) for t in tracks] == [("audio000001", 1, 42)]
+
+
+def test_a_partly_read_editorial_playlist_is_swapped_and_numbered(provider):
+    """The entries yt-dlp adds are swapped like the ones YouTube Music listed."""
+    client = MagicMock()
+    client.get_playlist.return_value = {
+        "trackCount": 3,
+        "tracks": [_track("video000001", title="Song 1"), _track("video000002", title="Song 2")],
+    }
+    client.get_watch_playlist.return_value = {"tracks": []}
+    official = {f"The Artist Song {n}": _audio(f"audio00000{n}", title=f"Song {n}") for n in (1, 3)}
+    client.search.side_effect = lambda query, **kwargs: [official[query]] if query in official else []
+    provider._ytmusic = client
+    ydl = MagicMock()
+    ydl.__enter__.return_value.extract_info.return_value = {
+        "entries": [
+            {"id": f"video00000{n}", "title": f"Song {n}", "uploader": "The Artist"} for n in (3, 1, 2)
+        ]
+    }
+    provider._yt_dlp_module = types.SimpleNamespace(YoutubeDL=lambda opts: ydl)
+
+    tracks = asyncio.run(provider.get_playlist_tracks(EDITORIAL))
+
+    assert [(track.item_id, track.position) for track in tracks] == [
+        ("audio000003", 1),
+        ("audio000001", 2),
+        ("video000002", 3),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1201,9 +1270,16 @@ def test_an_unusable_anonymous_client_keeps_the_tracks(provider):
 
 def test_raw_ytdlp_titles_neither_empty_a_mix_nor_poison_the_cache(provider):
     """yt-dlp names the artist in the title, which never equals the catalog title."""
+
+    def _watch(playlistId=None, videoId=None, limit=None):  # noqa: N803 - mirrors the ytmusicapi kwargs
+        if playlistId:
+            raise RuntimeError("queue unavailable")
+        # Answered, because a failed lookup is not remembered whatever the title.
+        return {"tracks": []}
+
     cache = _with_cache(provider)
     client = MagicMock()
-    client.get_watch_playlist.side_effect = RuntimeError("queue unavailable")
+    client.get_watch_playlist.side_effect = _watch
     client.get_playlist.side_effect = KeyError("contents")
     client.search.return_value = [_audio(title="Africa", artist="TOTO")]
     provider._ytmusic = client

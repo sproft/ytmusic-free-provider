@@ -446,3 +446,29 @@ def test_radio_playlist_still_resolves_tracks(provider):
     # Durations come from a clock string that needs reshaping; without it every
     # track renders as 0:00 in Music Assistant.
     assert any(t.duration for t in tracks), "no track carried a duration"
+
+
+def test_official_audio_still_replaces_music_videos(provider, caplog):
+    """Issue #124: a swap that stopped working would not show up anywhere.
+
+    The option keeps every track it cannot match. If YouTube renamed its track types
+    or changed what a song search returns, mixes would quietly go back to music
+    videos. The known videos are music videos whose official audio is in the catalog.
+    """
+    ytmusicapi = pytest.importorskip("ytmusicapi", reason="needed to look the songs up")
+    client = provider._ytmusic = ytmusicapi.YTMusic()
+    caplog.set_level("DEBUG")  # the only level that says why a lookup failed
+
+    videos = []
+    for video_id in KNOWN_VIDEO_IDS:
+        queue = client.get_watch_playlist(videoId=video_id, limit=1)
+        videos += [track for track in queue["tracks"] if track.get("videoId") == video_id]
+    assert videos, "the watch queue no longer contains the video it was asked for"
+
+    resolved = asyncio.run(provider._resolve_preferred_audio_batch(videos))
+
+    assert any(track["videoId"] not in KNOWN_VIDEO_IDS for track in resolved), (
+        "no known music video was swapped for its official audio. Failed lookups in the "
+        "log below mean YouTube is limiting this address. Without any, check whether the "
+        "track types or the song search results have changed."
+    )

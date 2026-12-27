@@ -547,6 +547,14 @@ def test_two_instances_keep_independent_quality_settings(monkeypatch):
     assert low._prefer_quality is False
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_the_official_audio_setting_reaches_the_provider(monkeypatch, value):
+    instance = _setup_instance(
+        monkeypatch, "inst_audio", {ytm.CONF_PREFER_OFFICIAL_AUDIO: value}
+    )
+    assert instance._prefer_official_audio is value
+
+
 def test_anonymous_instance_builds_client_without_auth(monkeypatch):
     instance = _setup_instance(
         monkeypatch, "inst_anon", {ytm.CONF_AUTH_TYPE: ytm.AUTH_TYPE_NONE}
