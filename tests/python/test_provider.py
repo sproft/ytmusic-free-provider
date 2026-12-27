@@ -4917,6 +4917,59 @@ def test_deleted_and_private_videos_are_left_out(provider, youtube_music, expect
     ]
 
 
+@pytest.mark.parametrize(
+    ("youtube_music", "ytdlp", "expected"),
+    [
+        ("audio_1 song_2 greyed", "song_1 song_2 song_3", "audio_1 song_2 song_3"),
+        ("audio_1 greyed audio_1", "song_1 song_2 audio_1", "audio_1 song_2 audio_1"),
+        ("audio_1 song_2", "song_1 short song_2", "song_1 short song_2"),
+        ("audio_1 song_2 song_3", "song_1 song_2 short song_3", "audio_1 song_2 short song_3"),
+        ("audio_1 song_2 greyed song_3", "song_1 song_2 song_3 short", "audio_1 song_2 song_3 short"),
+        ("song_1 own song_2", "song_1 song_2 short short_2", "song_1 own song_2 short short_2"),
+    ],
+    ids=[
+        "other-video-id",
+        "same-song-twice",
+        "short-beside-other-video-id",
+        "short-elsewhere",
+        "greyed-out-and-gone",
+        "visible-only-when-signed-in",
+    ],
+)
+def test_a_playlist_filled_from_ytdlp_lists_no_song_twice(
+    provider, youtube_music, ytdlp, expected
+):
+    """YouTube Music plays many songs under another video id than the playlist holds.
+
+    Both copies were listed, the one the playlist holds in its place and the one that
+    plays at the end. YouTube Music also leaves out shorts, so places can differ.
+    """
+    provider._ytmusic = MagicMock()
+    provider._ytmusic.get_playlist.return_value = {
+        "trackCount": 9,
+        "tracks": [
+            {
+                "videoId": None if song == "greyed" else song,
+                "title": song,
+                "artists": [{"id": "UC1", "name": "A"}],
+                "isAvailable": song != "greyed",
+            }
+            for song in youtube_music.split()
+        ],
+    }
+    ydl = MagicMock()
+    ydl.__enter__.return_value.extract_info.return_value = {
+        "entries": [{"id": song, "title": song, "uploader": "A"} for song in ytdlp.split()]
+    }
+    provider._yt_dlp_module = types.SimpleNamespace(YoutubeDL=lambda opts: ydl)
+
+    tracks = asyncio.run(provider.get_playlist_tracks("PLpartial"))
+
+    assert [(track.item_id, track.position) for track in tracks] == [
+        (song, position) for position, song in enumerate(expected.split(), 1)
+    ]
+
+
 def test_get_playlist_tracks_keeps_ytmusicapi_when_complete(provider):
     mock = MagicMock()
     mock.get_playlist = MagicMock(

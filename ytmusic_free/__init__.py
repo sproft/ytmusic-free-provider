@@ -36,11 +36,12 @@ import re
 import secrets
 import time
 import unicodedata
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import AsyncGenerator, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -252,7 +253,8 @@ PLAYLIST_TRACKS_CACHE_TTL = 3 * 3600
 #    from yt-dlp when YouTube Music lists entries but none of them is playable
 #    (issue #103).
 # 3: number the tracks in list order after a fill from yt-dlp.
-# 4: leave out the deleted and private videos yt-dlp lists.
+# 4: leave out the deleted and private videos yt-dlp lists, and list a song once
+#    when YouTube Music plays it under another video id than the playlist holds.
 PLAYLIST_CACHE_VERSION = "4"
 
 # The titles yt-dlp has for a deleted or private video. Which one it reports
@@ -3758,8 +3760,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
                         if isinstance(track_obj, dict)
                     ]
                 )
-            result = []
-            for index, track_obj in enumerate(parse_items, 1):
+            # One place per listed entry, None where YouTube Music cannot play it.
+            listed: list[Track | None] = [None] * len(parse_items)
+            for index, track_obj in enumerate(parse_items):
                 if not track_obj.get("isAvailable", True):
                     continue
                 with suppress(InvalidDataError, KeyError, TypeError):
@@ -3768,10 +3771,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
                         if prefer_atv
                         else track_obj
                     )
-                    track = self._parse_track(parse_obj)
-                    if track:
-                        track.position = index
-                        result.append(track)
+                    listed[index] = self._parse_track(parse_obj)
+            result = [track for track in listed if track]
             expected_count = self._parse_playlist_track_count(playlist_obj)
             # Private playlists never take the fill-the-gap fallback: yt-dlp
             # cannot see them, and the undercount test is chronically true for
@@ -3802,9 +3803,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
                         prov_playlist_id, seed
                     )
                 if len(ytdlp_result) > len(result):
-                    result = self._merge_playlist_track_results(result, ytdlp_result)
-            # Music Assistant 2.11 sorts a playlist by position. The numbers so far have
-            # holes where an entry was skipped, and repeat where yt-dlp filled gaps.
+                    result = self._merge_playlist_track_results(listed, ytdlp_result)
+            # Music Assistant 2.11 sorts a playlist by position.
             for index, track in enumerate(result, 1):
                 track.position = index
             await self._attach_album_years(result)
@@ -3889,19 +3889,37 @@ class YoutubeMusicFreeProvider(MusicProvider):
         return None
 
     @staticmethod
-    def _merge_playlist_track_results(primary: list[Track], fallback: list[Track]) -> list[Track]:
-        """Merge yt-dlp-only entries into the richer ytmusicapi result when possible."""
-        if not primary:
-            return fallback
-        primary_by_id = {track.item_id: track for track in primary}
-        fallback_ids = {track.item_id for track in fallback}
-        if not fallback_ids.intersection(primary_by_id):
-            return fallback
+    def _merge_playlist_track_results(
+        listed: list[Track | None], fallback: list[Track]
+    ) -> list[Track]:
+        """Fill the gaps in YouTube Music's list of a playlist from yt-dlp's list.
 
-        # Copies, because a song listed twice has a position for each of its places.
-        merged = [copy.copy(primary_by_id.get(track.item_id, track)) for track in fallback]
-        merged_ids = {track.item_id for track in merged}
-        merged.extend(track for track in primary if track.item_id not in merged_ids)
+        ``listed`` has None for each entry YouTube Music cannot play. Both lists keep
+        the playlist's order, so this works like a diff. Going by video id alone listed
+        a song twice whenever YouTube Music plays it under another id than the playlist
+        holds. Where both lists have equally many entries between two shared videos,
+        those are the same songs.
+        """
+        # YouTube Music also swaps in videos that are elsewhere in the playlist, so only
+        # a video that each list has once shows where the two line up.
+        count = Counter(track.item_id for track in (*listed, *fallback) if track)
+        shared = [
+            track.item_id if track and count[track.item_id] == 2 else None
+            for track in listed
+        ]
+        diff = SequenceMatcher(None, shared, [track.item_id for track in fallback])
+        merged: list[Track] = []
+        for _, start, end, fallback_start, fallback_end in diff.get_opcodes():
+            ours = listed[start:end]
+            theirs = fallback[fallback_start:fallback_end]
+            if len(ours) == len(theirs):
+                merged.extend(
+                    track or filler for track, filler in zip(ours, theirs, strict=True)
+                )
+            else:
+                # YouTube Music leaves out shorts, for example. Nothing shows which of
+                # these entries is the extra one, so use the list with more to play.
+                merged.extend(max([track for track in ours if track], theirs, key=len))
         return merged
 
     @staticmethod
