@@ -427,7 +427,8 @@ AUDIO_REPLACEMENT_CACHE_SIZE = 1000
 # provider reload does not pay for every lookup again. Bump the version when
 # the resolution rules change, so results made under the old rules are
 # ignored rather than trusted.
-ATV_RESOLUTION_CACHE_VERSION = "1"
+# 2: a title of symbols alone matches only itself.
+ATV_RESOLUTION_CACHE_VERSION = "2"
 
 # How much better a video has to match the query than the best catalog song
 # before it is ranked ahead of the songs, as a fraction of the query's tokens.
@@ -889,9 +890,15 @@ _GUEST_CREDIT_RE = re.compile(
 _GUEST_SEPARATOR_RE = re.compile(r"[,;&+/]|\b(?:and|with|x)\b", re.IGNORECASE)
 
 
-def _audio_title_without_guests(title: str) -> str:
-    """Drop a bracketed guest credit, which only some releases spell out."""
-    return _GUEST_CREDIT_RE.sub("", title).strip()
+def _audio_title_key(title: str) -> str:
+    """Return a title's comparison key.
+
+    A bracketed guest credit is left out, since only some releases spell it out. A
+    title of symbols alone ("$$$") has no letters or digits to compare, and an empty
+    key would equal every other such title, so it is compared as written.
+    """
+    bare = _GUEST_CREDIT_RE.sub("", title).strip()
+    return _audio_text_key(bare) or bare
 
 
 def _audio_guest_keys(title: str) -> set[str]:
@@ -2526,7 +2533,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
 
         eligible: list[dict[str, Any]] = []
         guests = _audio_guest_keys(title)
-        title_key = _audio_text_key(_audio_title_without_guests(title))
+        title_key = _audio_title_key(title)
         for candidate in (candidates or [])[:AUDIO_REPLACEMENT_SEARCH_LIMIT]:
             if not isinstance(candidate, dict):
                 continue
@@ -2536,8 +2543,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 not candidate_id
                 or candidate_id == original_id
                 or candidate.get("isAvailable") is False
-                or _audio_text_key(_audio_title_without_guests(candidate_title))
-                != title_key
+                or _audio_title_key(candidate_title) != title_key
             ):
                 continue
             # A missing credit is only less detail, but two different ones are

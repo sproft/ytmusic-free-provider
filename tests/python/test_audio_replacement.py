@@ -131,6 +131,20 @@ def test_a_guest_credit_does_not_prevent_a_match(provider, source, candidate, ma
     assert (resolved["videoId"] == "audio000001") is matches
 
 
+@pytest.mark.parametrize(("candidate", "matches"), [("$$$", True), ("?!", False)])
+def test_a_title_of_symbols_alone_matches_only_itself(provider, candidate, matches):
+    """It has no letters or digits to compare, which made all such titles equal."""
+    client = MagicMock()
+    client.search.return_value = [_audio(title=candidate)]
+    provider._ytmusic = client
+
+    resolved = asyncio.run(
+        provider._resolve_preferred_audio(_track(title="$$$ (Official Audio)"))
+    )
+
+    assert (resolved["videoId"] == "audio000001") is matches
+
+
 def test_the_release_with_the_same_guest_credit_wins(provider):
     client = MagicMock()
     client.search.return_value = [
