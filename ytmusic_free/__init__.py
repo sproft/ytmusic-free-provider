@@ -252,7 +252,8 @@ PLAYLIST_TRACKS_CACHE_TTL = 3 * 3600
 #    from yt-dlp when YouTube Music lists entries but none of them is playable
 #    (issue #103).
 # 3: number the tracks in list order after a fill from yt-dlp.
-PLAYLIST_CACHE_VERSION = "3"
+# 4: leave out the deleted and private videos yt-dlp lists.
+PLAYLIST_CACHE_VERSION = "4"
 
 # Catalogue metadata: an album's title, artwork and release year do not change
 # after it is published, and an artist's discography changes a few times a year
@@ -4022,14 +4023,19 @@ class YoutubeMusicFreeProvider(MusicProvider):
         if not info or not info.get("entries"):
             return []
 
+        # yt-dlp also lists deleted and private videos, but has no title for them.
+        # Named after their id, they showed up as tracks that can never play.
+        entries = [
+            entry
+            for entry in info["entries"]
+            if entry and entry.get("id") and entry.get("title")
+        ]
         raw_tracks: list[tuple[int, dict[str, Any]]] = []
-        for index, entry in enumerate(info["entries"] or [], 1):
-            if not entry or not entry.get("id"):
-                continue
+        for index, entry in enumerate(entries, 1):
             duration_val = entry.get("duration")
             track_obj = {
                 "videoId": entry["id"],
-                "title": entry.get("title") or entry["id"],
+                "title": entry["title"],
                 "duration": int(duration_val) if duration_val is not None else None,
                 "artists": [
                     {
