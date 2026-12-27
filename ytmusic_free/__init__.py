@@ -251,7 +251,8 @@ PLAYLIST_TRACKS_CACHE_TTL = 3 * 3600
 # 2: keep the requested playlist id when the detail payload omits it, and fill
 #    from yt-dlp when YouTube Music lists entries but none of them is playable
 #    (issue #103).
-PLAYLIST_CACHE_VERSION = "2"
+# 3: number the tracks in list order after a fill from yt-dlp.
+PLAYLIST_CACHE_VERSION = "3"
 
 # Catalogue metadata: an album's title, artwork and release year do not change
 # after it is published, and an artist's discography changes a few times a year
@@ -426,7 +427,8 @@ AUDIO_REPLACEMENT_CACHE_SIZE = 1000
 # provider reload does not pay for every lookup again. Bump the version when
 # the resolution rules change, so results made under the old rules are
 # ignored rather than trusted.
-ATV_RESOLUTION_CACHE_VERSION = "1"
+# 2: a title of symbols alone matches only itself.
+ATV_RESOLUTION_CACHE_VERSION = "2"
 
 # How much better a video has to match the query than the best catalog song
 # before it is ranked ahead of the songs, as a fraction of the query's tokens.
@@ -888,9 +890,15 @@ _GUEST_CREDIT_RE = re.compile(
 _GUEST_SEPARATOR_RE = re.compile(r"[,;&+/]|\b(?:and|with|x)\b", re.IGNORECASE)
 
 
-def _audio_title_without_guests(title: str) -> str:
-    """Drop a bracketed guest credit, which only some releases spell out."""
-    return _GUEST_CREDIT_RE.sub("", title).strip()
+def _audio_title_key(title: str) -> str:
+    """Return a title's comparison key.
+
+    A bracketed guest credit is left out, since only some releases spell it out. A
+    title of symbols alone ("$$$") has no letters or digits to compare, and an empty
+    key would equal every other such title, so it is compared as written.
+    """
+    bare = _GUEST_CREDIT_RE.sub("", title).strip()
+    return _audio_text_key(bare) or bare
 
 
 def _audio_guest_keys(title: str) -> set[str]:
@@ -2525,7 +2533,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
 
         eligible: list[dict[str, Any]] = []
         guests = _audio_guest_keys(title)
-        title_key = _audio_text_key(_audio_title_without_guests(title))
+        title_key = _audio_title_key(title)
         for candidate in (candidates or [])[:AUDIO_REPLACEMENT_SEARCH_LIMIT]:
             if not isinstance(candidate, dict):
                 continue
@@ -2535,8 +2543,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 not candidate_id
                 or candidate_id == original_id
                 or candidate.get("isAvailable") is False
-                or _audio_text_key(_audio_title_without_guests(candidate_title))
-                != title_key
+                or _audio_title_key(candidate_title) != title_key
             ):
                 continue
             # A missing credit is only less detail, but two different ones are
@@ -2645,6 +2652,10 @@ class YoutubeMusicFreeProvider(MusicProvider):
             track_obj.get("videoType") in (VIDEO_TYPE_PODCAST_EPISODE, VIDEO_TYPE_UPLOAD)
             or track_obj.get("resultType") == "podcast"
         ):
+            return dict(track_obj)
+        # Already official audio, so there is nothing to look up. A remembered copy could
+        # be another list's entry, and the one in a mix carries no explicit badge.
+        if track_obj.get("videoType") == VIDEO_TYPE_ATV and _usable_audio_metadata(track_obj):
             return dict(track_obj)
         video_id = str(track_obj.get("videoId") or "")
         if not video_id:
@@ -3787,9 +3798,10 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     )
                 if len(ytdlp_result) > len(result):
                     result = self._merge_playlist_track_results(result, ytdlp_result)
-            if prefer_atv:
-                for index, track in enumerate(result, 1):
-                    track.position = index
+            # Music Assistant 2.11 sorts a playlist by position. The numbers so far have
+            # holes where an entry was skipped, and repeat where yt-dlp filled gaps.
+            for index, track in enumerate(result, 1):
+                track.position = index
             await self._attach_album_years(result)
             return result
         except (MediaNotFoundError, UnplayableMediaError):
@@ -3881,7 +3893,8 @@ class YoutubeMusicFreeProvider(MusicProvider):
         if not fallback_ids.intersection(primary_by_id):
             return fallback
 
-        merged = [primary_by_id.get(track.item_id, track) for track in fallback]
+        # Copies, because a song listed twice has a position for each of its places.
+        merged = [copy.copy(primary_by_id.get(track.item_id, track)) for track in fallback]
         merged_ids = {track.item_id for track in merged}
         merged.extend(track for track in primary if track.item_id not in merged_ids)
         return merged

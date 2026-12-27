@@ -547,6 +547,14 @@ def test_two_instances_keep_independent_quality_settings(monkeypatch):
     assert low._prefer_quality is False
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_the_official_audio_setting_reaches_the_provider(monkeypatch, value):
+    instance = _setup_instance(
+        monkeypatch, "inst_audio", {ytm.CONF_PREFER_OFFICIAL_AUDIO: value}
+    )
+    assert instance._prefer_official_audio is value
+
+
 def test_anonymous_instance_builds_client_without_auth(monkeypatch):
     instance = _setup_instance(
         monkeypatch, "inst_anon", {ytm.CONF_AUTH_TYPE: ytm.AUTH_TYPE_NONE}
@@ -4825,6 +4833,38 @@ def test_get_playlist_tracks_uses_ytdlp_when_ytmusicapi_is_partial(provider):
     # the only thing that makes a radio id openable at all (issue #47).
     assert seen["playlist_id"] == "PLpartial"
     assert seen["seed"] == "ytm_1"
+
+
+@pytest.mark.parametrize(
+    ("read", "listed"),
+    [("15", "12345"), ("121", "1213")],
+    ids=["gaps", "song-listed-twice"],
+)
+def test_a_playlist_filled_from_ytdlp_is_numbered_in_list_order(provider, read, listed):
+    """Music Assistant 2.11 sorts a playlist by position, so a wrong one moves the track.
+
+    YouTube Music and yt-dlp each number the entries they return, so after the merge
+    two tracks could share a position.
+    """
+    provider._ytmusic = MagicMock()
+    provider._ytmusic.get_playlist.return_value = {
+        "trackCount": len(listed),
+        "tracks": [
+            {"videoId": f"song_{n}", "title": n, "artists": [{"id": "UC1", "name": "A"}]}
+            for n in read
+        ],
+    }
+    ydl = MagicMock()
+    ydl.__enter__.return_value.extract_info.return_value = {
+        "entries": [{"id": f"song_{n}", "title": n, "uploader": "A"} for n in listed]
+    }
+    provider._yt_dlp_module = types.SimpleNamespace(YoutubeDL=lambda opts: ydl)
+
+    tracks = asyncio.run(provider.get_playlist_tracks("PLpartial"))
+
+    assert [(track.item_id, track.position) for track in tracks] == [
+        (f"song_{n}", position) for position, n in enumerate(listed, 1)
+    ]
 
 
 def test_get_playlist_tracks_keeps_ytmusicapi_when_complete(provider):
