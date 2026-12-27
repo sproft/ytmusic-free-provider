@@ -2647,6 +2647,10 @@ class YoutubeMusicFreeProvider(MusicProvider):
             or track_obj.get("resultType") == "podcast"
         ):
             return dict(track_obj)
+        # Already official audio, so there is nothing to look up. A remembered copy could
+        # be another list's entry, and the one in a mix carries no explicit badge.
+        if track_obj.get("videoType") == VIDEO_TYPE_ATV and _usable_audio_metadata(track_obj):
+            return dict(track_obj)
         video_id = str(track_obj.get("videoId") or "")
         if not video_id:
             return dict(track_obj)

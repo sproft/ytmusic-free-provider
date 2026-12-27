@@ -809,6 +809,21 @@ def test_resolution_survives_a_restart_through_the_ma_cache(provider):
     assert len(cache.store) == 1
 
 
+def test_an_official_track_keeps_the_details_of_its_own_list(provider):
+    """A mix carries no explicit badge, so its entry must not replace the playlist's."""
+    cache = _with_cache(provider)
+    client = MagicMock()
+    client.get_watch_playlist.return_value = {"tracks": [_audio()]}
+    client.get_playlist.return_value = {"trackCount": 1, "tracks": [_audio(isExplicit=True)]}
+    provider._ytmusic = client
+
+    asyncio.run(provider.get_playlist_tracks("RDvideo000001"))
+    tracks = asyncio.run(provider.get_playlist_tracks(EDITORIAL))
+
+    assert [(t.item_id, t.metadata.explicit) for t in tracks] == [("audio000001", True)]
+    assert cache.store == {}, "nothing was looked up, so there is nothing to remember"
+
+
 def test_persisted_negative_is_honoured(provider):
     cache = _with_cache(provider)
     client = MagicMock()
