@@ -4970,6 +4970,146 @@ def test_a_playlist_filled_from_ytdlp_lists_no_song_twice(
     ]
 
 
+def _playlist_with_greyed_out_entries(provider, *entries, shown=(), **playlist):
+    """Let YouTube Music list ``entries`` and youtube.com show the videos in ``shown``.
+
+    Returns the options of each yt-dlp read. An entry is a tuple of the video id, what
+    YouTube Music says about it and changes to the entry.
+    """
+    tracks = []
+    for video_id, state, changes in entries:
+        frame = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg?sqp=x"
+        tracks.append(
+            {
+                "videoId": video_id if state == "playable" else None,
+                "title": f"Title of {video_id}",
+                "artists": [{"id": None, "name": "Artist"}],
+                "thumbnails": [{"url": frame, "width": 400, "height": 225}],
+                "duration_seconds": 225,
+                "isAvailable": state == "playable",
+                **changes,
+            }
+        )
+    provider._ytmusic = MagicMock()
+    provider._ytmusic.get_playlist.return_value = {
+        "trackCount": len(tracks),
+        "privacy": "PUBLIC",
+        "tracks": tracks,
+        **playlist,
+    }
+    ydl = MagicMock()
+    ydl.__enter__.return_value.extract_info.return_value = {
+        "entries": [{"id": i, "title": f"Artist - {i}", "uploader": "Channel"} for i in shown]
+    }
+    reads = []
+    provider._yt_dlp_module = types.SimpleNamespace(
+        YoutubeDL=lambda opts: reads.append(opts) or ydl
+    )
+    return reads
+
+
+_ALBUM_ART = {"thumbnails": [{"url": "https://yt3.googleusercontent.com/x=w120", "width": 120}]}
+
+
+def test_greyed_out_videos_that_play_are_listed_in_their_place(provider):
+    """YouTube Music greys out videos that play on youtube.com, and they were missing."""
+    reads = _playlist_with_greyed_out_entries(
+        provider,
+        ("greyed_1_ok", "greyed out", {}),
+        ("song_1_____", "playable", {}),
+        ("blocked____", "greyed out", {}),
+        ("greyed_2_ok", "greyed out", {}),
+        # A swapped song: youtube.com hides the video the playlist holds.
+        ("song_2_____", "playable", {}),
+        ("greyed_3_ok", "greyed out", {}),
+        shown=["greyed_1_ok", "song_1_____", "greyed_2_ok", "greyed_3_ok", "short______"],
+    )
+
+    tracks = asyncio.run(provider.get_playlist_tracks("PLcomplete"))
+
+    assert [(track.item_id, track.position) for track in tracks] == [
+        ("greyed_1_ok", 1),
+        ("song_1_____", 2),
+        ("greyed_2_ok", 3),
+        ("song_2_____", 4),
+        ("greyed_3_ok", 5),
+    ]
+    # YouTube Music's title and artist, as for every other track of the playlist.
+    assert (tracks[0].name, tracks[0].artists[0].name) == ("Title of greyed_1_ok", "Artist")
+    assert all(mapping.available for track in tracks for mapping in track.provider_mappings)
+    # One read, of the list youtube.com shows.
+    assert [opts.get("compat_opts") for opts in reads] == [{"no-youtube-unavailable-videos"}]
+
+
+def test_ytdlp_knows_the_option_that_hides_unavailable_videos():
+    """yt-dlp ignores an option it does not know, and videos that never play would be listed."""
+    yt_dlp = pytest.importorskip("yt_dlp")
+    option = "no-youtube-unavailable-videos"
+
+    parsed = yt_dlp.parse_options(["--ignore-config", "--compat-options", option])
+
+    assert option in parsed.ydl_opts["compat_opts"]
+
+
+def test_a_greyed_out_song_of_an_own_playlist_is_found_by_its_id(provider):
+    """Album artwork does not show which video it is, but an own playlist names it."""
+    _playlist_with_greyed_out_entries(
+        provider,
+        ("song_1_____", "playable", {}),
+        ("greyed_1_ok", "greyed out", {**_ALBUM_ART, "videoId": "greyed_1_ok"}),
+        shown=["song_1_____", "greyed_1_ok"],
+    )
+
+    tracks = asyncio.run(provider.get_playlist_tracks("PLown"))
+
+    assert [track.item_id for track in tracks] == ["song_1_____", "greyed_1_ok"]
+
+
+@pytest.mark.parametrize(
+    ("playlist_id", "playlist", "changes"),
+    [
+        ("LM", {}, {}),
+        ("PLown", {"privacy": "PRIVATE"}, {}),
+        ("RDCLAK5uy_editorial", {}, {}),
+        ("PLcomplete", {}, {"duration_seconds": None}),
+        ("PLcomplete", {}, _ALBUM_ART),
+        ("PLcomplete", {}, {"thumbnails": None}),
+    ],
+    ids=["liked-songs", "own-private", "editorial", "live-stream", "album-art", "no-artwork"],
+)
+def test_no_read_for_greyed_out_entries_it_cannot_help(provider, playlist_id, playlist, changes):
+    reads = _playlist_with_greyed_out_entries(
+        provider,
+        ("song_1_____", "playable", {}),
+        ("greyed_1___", "greyed out", changes),
+        shown=["song_1_____", "greyed_1___"],
+        **playlist,
+    )
+
+    tracks = asyncio.run(provider.get_playlist_tracks(playlist_id))
+
+    assert [track.item_id for track in tracks] == ["song_1_____"]
+    assert reads == []
+
+
+def test_a_playlist_stays_complete_when_its_greyed_out_videos_cannot_be_checked(provider):
+    _playlist_with_greyed_out_entries(
+        provider,
+        ("song_1_____", "playable", {}),
+        ("greyed_1___", "greyed out", {}),
+        ("song_2_____", "playable", {}),
+    )
+    ydl = provider._yt_dlp_module.YoutubeDL({}).__enter__()
+    ydl.extract_info.side_effect = RuntimeError("HTTP Error 429: Too Many Requests")
+
+    tracks = asyncio.run(provider.get_playlist_tracks("PLcomplete"))
+
+    assert [(track.item_id, track.position) for track in tracks] == [
+        ("song_1_____", 1),
+        ("song_2_____", 2),
+    ]
+
+
 def test_get_playlist_tracks_keeps_ytmusicapi_when_complete(provider):
     mock = MagicMock()
     mock.get_playlist = MagicMock(

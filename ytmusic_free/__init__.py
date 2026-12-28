@@ -255,7 +255,8 @@ PLAYLIST_TRACKS_CACHE_TTL = 3 * 3600
 # 3: number the tracks in list order after a fill from yt-dlp.
 # 4: leave out the deleted and private videos yt-dlp lists, and list a song once
 #    when YouTube Music plays it under another video id than the playlist holds.
-PLAYLIST_CACHE_VERSION = "4"
+# 5: list the videos YouTube Music greys out although they can be played.
+PLAYLIST_CACHE_VERSION = "5"
 
 # The titles yt-dlp has for a deleted or private video. Which one it reports
 # depends on the page layout YouTube answers with.
@@ -670,6 +671,9 @@ _YT_SHORT_TOKEN = re.compile(r"(?:^|[^\w.])youtu\.be[/\s]+([\w-]{11})", re.I)
 _YT_VIDEO_ID = re.compile(r"[?&\s]v=([\w-]{11})", re.I)
 _YT_LIST_ID = re.compile(r"[?&\s]list=([\w-]{10,})", re.I)
 
+# A thumbnail that is a frame of the video has the video id in its address.
+_YT_FRAME_VIDEO_ID = re.compile(r"ytimg\.com/vi(?:_webp)?/([\w-]{11})/")
+
 # "RD" covers two different things, and the difference decides which endpoint
 # can answer for an id. Issue #47.
 #
@@ -854,6 +858,23 @@ def _radio_seed_video_id(playlist_id: str) -> str | None:
     """
     match = _YT_RADIO_SEED_RE.match(_strip_browse_prefix(playlist_id))
     return match.group(1) if match else None
+
+
+def _greyed_out_video_id(entry: dict[str, Any]) -> str | None:
+    """Return the video of a playlist entry that YouTube Music greys out.
+
+    YouTube Music names it only in the user's own playlists, but the thumbnail of a
+    video is one of its frames. None for running live streams and premieres, which the
+    provider cannot play: they are the entries without a duration.
+    """
+    if entry.get("isAvailable", True) or not entry.get("duration_seconds"):
+        return None
+    if video_id := entry.get("videoId"):
+        return str(video_id)
+    for thumbnail in entry.get("thumbnails") or []:
+        if match := _YT_FRAME_VIDEO_ID.search(thumbnail.get("url") or ""):
+            return match.group(1)
+    return None
 
 
 def _audio_text_key(text: str) -> str:
@@ -3804,6 +3825,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     )
                 if len(ytdlp_result) > len(result):
                     result = self._merge_playlist_track_results(listed, ytdlp_result)
+            # yt-dlp cannot read a private playlist, nor open a radio id as a playlist page.
+            elif not (
+                _is_private_playlist_id(prov_playlist_id)
+                or _is_radio_playlist_id(prov_playlist_id)
+                or playlist_obj.get("privacy") == "PRIVATE"
+            ):
+                await self._add_playable_greyed_out(prov_playlist_id, parse_items, listed)
+                result = [track for track in listed if track]
             # Music Assistant 2.11 sorts a playlist by position.
             for index, track in enumerate(result, 1):
                 track.position = index
@@ -3887,6 +3916,30 @@ class YoutubeMusicFreeProvider(MusicProvider):
             if match := re.search(r"\d+", raw_count.replace(",", "")):
                 return int(match.group(0))
         return None
+
+    async def _add_playable_greyed_out(
+        self, playlist_id: str, entries: list[dict[str, Any]], listed: list[Track | None]
+    ) -> None:
+        """Fill in the entries YouTube Music greys out although their video can be played.
+
+        ``listed`` holds None in their places. youtube.com hides the videos that cannot
+        be played from here, so one read of its list shows which ones can.
+        """
+        greyed_out = {
+            index: video_id
+            for index, entry in enumerate(entries)
+            if (video_id := _greyed_out_video_id(entry))
+        }
+        if not greyed_out:
+            return
+        shown = await self._get_playlist_tracks_via_ytdlp(playlist_id, hide_unavailable=True)
+        playable = {track.item_id for track in shown}
+        for index, video_id in greyed_out.items():
+            if video_id in playable:
+                with suppress(InvalidDataError, KeyError, TypeError):
+                    listed[index] = self._parse_track(
+                        {**entries[index], "videoId": video_id, "isAvailable": True}
+                    )
 
     @staticmethod
     def _merge_playlist_track_results(
@@ -4009,12 +4062,16 @@ class YoutubeMusicFreeProvider(MusicProvider):
         seed_video_id: str | None = None,
         *,
         prefer_atv: bool = False,
+        hide_unavailable: bool = False,
     ) -> list[Track]:
         """Get playlist tracks via yt-dlp flat extraction (no auth required).
 
         ``seed_video_id`` is only meaningful for radio ids, which cannot be
         opened without one. Callers that already hold a track from the mix
         should pass it; see ``_yt_playlist_url``.
+
+        ``hide_unavailable`` leaves out the videos that cannot be played from here, as
+        youtube.com does by default. yt-dlp asks for them too unless told not to.
         """
 
         def _extract() -> dict | None:
@@ -4022,11 +4079,13 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 self._yt_dlp_module = importlib.import_module("yt_dlp")
             yt_dlp = self._yt_dlp_module
             url = self._yt_playlist_url(playlist_id, seed_video_id)
-            ydl_opts = {
+            ydl_opts: dict[str, Any] = {
                 "quiet": True,
                 "no_warnings": True,
                 "extract_flat": True,
             }
+            if hide_unavailable:
+                ydl_opts["compat_opts"] = {"no-youtube-unavailable-videos"}
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 try:
                     return ydl.extract_info(url, download=False)
