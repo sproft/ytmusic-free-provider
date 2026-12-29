@@ -1,6 +1,6 @@
 name: "Provider Watcher"
-description: "Keeps the ytmusic_free provider installed in the media server across container restarts. Installs provider 1.7.1."
-version: "1.7.1"
+description: "Keeps the ytmusic_free provider installed in the media server across container restarts. Installs provider 1.7.2."
+version: "1.7.2"
 slug: ma_provider_watcher
 init: false
 boot: auto
