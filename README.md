@@ -464,9 +464,10 @@ YouTube Music's mixes, song radio and editorial playlists often pick a song's mu
 - If the playlist still lists and opens in the UI but its URI ends at `playlist/` with nothing after it, YouTube's detail response carried no playlist id and earlier versions parsed that into an empty one. Which playlists that hits depends on the page layout YouTube serves, so a playlist can fail one day and work the next. 1.2.4 keeps the id the request was made with, and cached playlist lookups from older versions are refetched on first use, so no manual cache clear is needed.
 - If YouTube Music shows every entry of a playlist greyed out while the videos play on youtube.com, 1.2.4 reads the track list from YouTube's playlist page through yt-dlp instead, the same fallback that already fills in playlists YouTube Music returns incomplete. Background: [#103](https://github.com/sproft/ytmusic-free-provider/issues/103).
 
-**Some videos of a playlist are missing**
+**Some videos of a playlist are missing or never play**
 - YouTube Music greys out videos it cannot play. The provider left all of them out, although some play on youtube.com. Versions after 1.7.1 list the ones that play, at the position they have in the playlist. To find them, the provider reads the playlist once more through yt-dlp. For a few hundred entries that takes 1 to 3 seconds, and you wait for it only when you open such a playlist for the first time.
-- Still left out are videos that cannot be played where your server is, running live streams, and greyed-out entries of your private playlists, which yt-dlp cannot read.
+- YouTube Music lists many long playlists only in part. The provider fills in the rest through yt-dlp, which also brought in videos that cannot be played where your server is. Versions after 1.7.2 leave those out.
+- Still left out are videos that cannot be played where your server is, and greyed-out entries of your private playlists, which yt-dlp cannot read. Running live streams are left out too, unless YouTube Music lists the playlist only in part.
 
 **Mixes look different every time I open them**
 - Fixed in current versions. Auto-generated playlists (My Supermix, Discover Mix, song radio) come from YouTube's watch endpoint, which builds a new list on every request: two consecutive calls for the same mix returned 147 tracks each with nothing in common. Nothing was cached, so the playlist you were looking at was regenerated on each render, and every render cost a request to YouTube.
