@@ -4877,10 +4877,11 @@ def test_a_playlist_filled_from_ytdlp_is_numbered_in_list_order(provider, read, 
     ],
     ids=["fills-a-gap", "nothing-else-missing", "ytdlp-alone"],
 )
-def test_deleted_and_private_videos_are_left_out(provider, youtube_music, expected):
-    """YouTube counts them, and yt-dlp lists them untitled or with a placeholder.
+def test_deleted_private_and_members_only_videos_are_left_out(provider, youtube_music, expected):
+    """YouTube counts them, and they came back as tracks that could never play.
 
-    They came back as tracks that could never play.
+    yt-dlp lists deleted and private videos untitled or with a placeholder. A members-only
+    video looks like any other, except for its availability.
     """
     provider._ytmusic = MagicMock()
     if isinstance(youtube_music, Exception):
@@ -4901,6 +4902,7 @@ def test_deleted_and_private_videos_are_left_out(provider, youtube_music, expect
         "entries": [
             {"id": "deleted", "title": None},
             song_1,
+            {"id": "members", "title": "Bonus", "availability": "subscriber_only"},
             {"id": "private", "title": None},
             song_2,
             {"id": "deleted_too", "title": "[Deleted video]"},
