@@ -4792,6 +4792,84 @@ def test_get_track_normalizes_video_details(provider):
     assert track.duration == 200
 
 
+@pytest.mark.parametrize(
+    ("video_type", "author", "queue", "expected"),
+    [
+        ("ATV", ("AMENRA", "UCamenra"), None, "UCamenra"),
+        (
+            "ATV",
+            ("Calvin Harris & Dua Lipa", "UCcalvin"),
+            [("Calvin Harris", "UCcalvin"), ("Dua Lipa", "UCdua")],
+            "UCcalvin UCdua",
+        ),
+        # YouTube Music does not link every artist it names.
+        (
+            "ATV",
+            ("Calvin Harris, Dua Lipa, & Guest", "UCcalvin"),
+            [("Calvin Harris", "UCcalvin"), ("Dua Lipa", "UCdua"), ("Guest", None)],
+            "UCcalvin UCdua unknown_Guest",
+        ),
+        ("OMV", ("Spektrem", "UClabel"), [("Spektrem", "UCspektrem")], "UCspektrem"),
+        ("UGC", ("Uploader", "UCuploader"), None, "unknown_Uploader"),
+        ("OFFICIAL_SOURCE_MUSIC", ("Singer", "UCradio"), [("Radio", "UCradio")], "unknown_Singer"),
+        ("ATV", ("Calvin Harris & Dua Lipa", "UCcalvin"), RuntimeError("no queue"), "UCcalvin"),
+        ("ATV", ("Calvin Harris & Dua Lipa", "UCcalvin"), [], "UCcalvin"),
+    ],
+    ids=[
+        "one-artist",
+        "several-artists",
+        "one-without-a-link",
+        "uploaded-by-a-label",
+        "uploaded-by-a-user",
+        "no-artist-page-anywhere",
+        "queue-unreadable",
+        "queue-without-the-song",
+    ],
+)
+def test_get_track_links_the_artists_that_have_a_page(
+    provider, video_type, author, queue, expected
+):
+    """Every artist of a track opened an empty page, because its id was dropped (issue #135).
+
+    An id without an artist page is no use either: Music Assistant drops such an artist, and
+    it does not add a track without artists to the library.
+    """
+    pages = {
+        "UCamenra": "Amenra",
+        "UCcalvin": "Calvin Harris",
+        "UCdua": "Dua Lipa",
+        "UCspektrem": "Spektrem",
+    }
+    name, channel_id = author
+    client = provider._ytmusic = MagicMock()
+    client.get_song.return_value = {
+        "videoDetails": {
+            "videoId": "song",
+            "title": "Song",
+            "author": name,
+            "channelId": channel_id,
+            "musicVideoType": f"MUSIC_VIDEO_TYPE_{video_type}",
+        }
+    }
+    # ytmusicapi raises a KeyError for a channel without an artist page.
+    client.get_artist.side_effect = lambda artist_id: {"name": pages[artist_id]}
+    if isinstance(queue, Exception):
+        client.get_watch_playlist.side_effect = queue
+    else:
+        tracks = [{"videoId": "next song", "artists": [{"name": "Amenra", "id": "UCamenra"}]}]
+        if queue:
+            artists = [{"name": artist, "id": artist_id} for artist, artist_id in queue]
+            tracks.insert(0, {"videoId": "song", "artists": artists})
+        client.get_watch_playlist.return_value = {"tracks": tracks}
+
+    track = asyncio.run(provider.get_track("song"))
+
+    assert " ".join(artist.item_id for artist in track.artists) == expected
+    assert client.get_watch_playlist.call_count == (queue is not None)
+    for artist in track.artists:
+        assert asyncio.run(provider.get_artist(artist.item_id)).name
+
+
 def test_get_playlist_tracks_uses_ytdlp_when_ytmusicapi_is_partial(provider):
     mock = MagicMock()
     mock.get_playlist = MagicMock(
