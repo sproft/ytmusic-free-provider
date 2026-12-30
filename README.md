@@ -466,8 +466,8 @@ YouTube Music's mixes, song radio and editorial playlists often pick a song's mu
 
 **Some videos of a playlist are missing or never play**
 - YouTube Music greys out videos it cannot play. The provider left all of them out, although some play on youtube.com. Versions after 1.7.1 list the ones that play, at the position they have in the playlist. To find them, the provider reads the playlist once more through yt-dlp. For a few hundred entries that takes 1 to 3 seconds, and you wait for it only when you open such a playlist for the first time.
-- YouTube Music lists many long playlists only in part. The provider fills in the rest through yt-dlp, which also brought in videos that cannot be played where your server is. Versions after 1.7.2 leave those out.
-- Still left out are videos that cannot be played where your server is, and greyed-out entries of your private playlists, which yt-dlp cannot read. Running live streams are left out too, unless YouTube Music lists the playlist only in part.
+- YouTube Music lists many long playlists only in part. The provider fills in the rest through yt-dlp, which also brought in videos that cannot be played where your server is, and members-only videos. Versions after 1.7.2 leave those out.
+- Still left out are videos that cannot be played where your server is, members-only videos, and greyed-out entries of your private playlists, which yt-dlp cannot read. Running live streams are left out too, unless YouTube Music lists the playlist only in part.
 
 **Mixes look different every time I open them**
 - Fixed in current versions. Auto-generated playlists (My Supermix, Discover Mix, song radio) come from YouTube's watch endpoint, which builds a new list on every request: two consecutive calls for the same mix returned 147 tracks each with nothing in common. Nothing was cached, so the playlist you were looking at was regenerated on each render, and every render cost a request to YouTube.

@@ -257,7 +257,8 @@ PLAYLIST_TRACKS_CACHE_TTL = 3 * 3600
 #    when YouTube Music plays it under another video id than the playlist holds.
 # 5: list the videos YouTube Music greys out although they can be played.
 # 6: leave out the videos that cannot be played when yt-dlp fills in a playlist.
-PLAYLIST_CACHE_VERSION = "6"
+# 7: leave out members-only videos as well.
+PLAYLIST_CACHE_VERSION = "7"
 
 # The titles yt-dlp has for a deleted or private video. Which one it reports
 # depends on the page layout YouTube answers with.
@@ -4111,13 +4112,15 @@ class YoutubeMusicFreeProvider(MusicProvider):
             return []
 
         # yt-dlp also lists deleted and private videos, and they showed up as tracks
-        # that can never play.
+        # that can never play. So did members-only videos: catalog playback is
+        # anonymous, which shuts out paying members too.
         entries = [
             entry
             for entry in info["entries"]
             if entry
             and entry.get("id")
             and entry.get("title") not in _YTDLP_DEAD_VIDEO_TITLES
+            and entry.get("availability") != "subscriber_only"
         ]
         raw_tracks: list[tuple[int, dict[str, Any]]] = []
         for index, entry in enumerate(entries, 1):
