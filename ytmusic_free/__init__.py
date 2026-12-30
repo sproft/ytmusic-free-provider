@@ -274,13 +274,13 @@ ARTIST_CACHE_TTL = 7 * 24 * 3600
 
 # Stored as the cache checksum on the long-lived lookups that return tracks
 # (get_track, get_album_tracks, get_artist_toptracks). Music Assistant treats an
-# entry whose checksum differs as a miss, so bumping this when a change to
-# _parse_track alters what tracks contain retires each old entry on its next
-# lookup, well before its 30 days run out. Albums and artists are left alone so
-# the album-year lookups keep their warm cache; the short-lived caches turn
-# over on their own.
+# entry whose checksum differs as a miss, so bumping this when a change alters
+# what tracks contain retires each old entry on its next lookup, well before its
+# 30 days run out. Albums and artists are left alone so the album-year lookups
+# keep their warm cache; the short-lived caches turn over on their own.
 # 2: THUMB fallback for video uploads (issue #90).
-TRACK_CACHE_VERSION = "2"
+# 3: get_track links the artists to their pages (issue #135).
+TRACK_CACHE_VERSION = "3"
 
 # Stored as the cache checksum on get_artist_albums. Music Assistant treats an
 # entry whose checksum differs as a miss, so bumping this when a change alters
@@ -410,6 +410,7 @@ VIDEO_TYPE_PODCAST_EPISODE = "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"
 # not always carry the field, so a missing value must be verified rather than
 # guessed from the result tab, title or artwork.
 VIDEO_TYPE_ATV = "MUSIC_VIDEO_TYPE_ATV"
+VIDEO_TYPE_UGC = "MUSIC_VIDEO_TYPE_UGC"
 
 # A song the user uploaded to their own library: already audio, and private, so
 # no catalog recording should stand in for it.
@@ -3136,7 +3137,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     "videoId": video_details.get("videoId", video_id),
                     "title": video_details.get("title", video_id),
                     "duration_seconds": video_details.get("lengthSeconds"),
-                    "artists": [{"name": video_details.get("author", "Unknown"), "id": None}],
+                    "artists": await self._song_artists(video_id, video_details),
                     "thumbnails": video_details.get("thumbnail", {}).get("thumbnails", []),
                     "isAvailable": True,
                 }
@@ -3145,6 +3146,61 @@ class YoutubeMusicFreeProvider(MusicProvider):
         except Exception as e:
             self.logger.debug("get_song failed for %s: %s", video_id, e)
         return self._minimal_track(prov_track_id)
+
+    async def _song_artists(
+        self, video_id: str, video_details: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Return a song's artists, with an id only for those that have an artist page.
+
+        Music Assistant drops an artist that ``get_artist`` cannot resolve, and it refuses
+        to add a track without artists to the library. The channel of a user's upload has
+        no artist page, so its name stays a placeholder, as every artist here was before
+        issue #135.
+
+        ``get_song`` names one channel and joins several artists into one name. That
+        settles it when the channel's page has the same name. Otherwise the watch queue is
+        asked: it lists the artists one by one, and names the artist where a label uploaded
+        the video. It takes three times as long, and Music Assistant waits for this method
+        before it plays a song, so not every song pays for it.
+        """
+        author = video_details.get("author") or "Unknown"
+        channel = {"name": author, "id": video_details.get("channelId")}
+        page = await self._artist_page(channel["id"])
+        if page and page.name.casefold() == author.casefold():
+            return [channel]
+        if video_details.get("musicVideoType") not in (None, VIDEO_TYPE_UGC):
+            try:
+                watch_playlist = await asyncio.to_thread(
+                    self._ytmusic.get_watch_playlist, videoId=video_id, limit=1
+                )
+                artists = next(
+                    (
+                        entry["artists"]
+                        for entry in watch_playlist["tracks"]
+                        if entry.get("videoId") == video_id
+                    ),
+                    [],
+                )
+                pages = await asyncio.gather(
+                    *(self._artist_page(artist.get("id")) for artist in artists)
+                )
+                if any(pages):
+                    return [
+                        artist if linked else {**artist, "id": f"unknown_{artist['name']}"}
+                        for artist, linked in zip(artists, pages, strict=True)
+                    ]
+            except Exception as err:  # noqa: BLE001 - the name alone still makes a track
+                self.logger.debug("no artists from the watch queue for %s: %s", video_id, err)
+        return [channel if page else {"name": author, "id": None}]
+
+    async def _artist_page(self, artist_id: str | None) -> Artist | None:
+        """Return the artist behind an id, or None when it has no artist page."""
+        if not artist_id:
+            return None
+        try:
+            return await self.get_artist(artist_id)
+        except MediaNotFoundError:
+            return None
 
     def _apply_trim(
         self, track: Track, encoded_id: str, start: int | None, end: int | None

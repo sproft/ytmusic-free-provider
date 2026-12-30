@@ -469,6 +469,11 @@ YouTube Music's mixes, song radio and editorial playlists often pick a song's mu
 - YouTube Music lists many long playlists only in part. The provider fills in the rest through yt-dlp, which also brought in videos that cannot be played where your server is, and members-only videos. Versions after 1.7.2 leave those out.
 - Still left out are videos that cannot be played where your server is, members-only videos, and greyed-out entries of your private playlists, which yt-dlp cannot read. Running live streams are left out too, unless YouTube Music lists the playlist only in part.
 
+**Opening an artist from a track shows an empty page**
+- Fixed in versions after 1.7.2. The track page and the Now Playing screen linked every artist to a placeholder that has only a name, and listed several artists as one.
+- A track that is already in your library keeps the old link until you choose **Refresh item** in its menu.
+- The page stays empty for most videos that users uploaded, such as concert recordings: YouTube Music has no artist page for their channels.
+
 **Mixes look different every time I open them**
 - Fixed in current versions. Auto-generated playlists (My Supermix, Discover Mix, song radio) come from YouTube's watch endpoint, which builds a new list on every request: two consecutive calls for the same mix returned 147 tracks each with nothing in common. Nothing was cached, so the playlist you were looking at was regenerated on each render, and every render cost a request to YouTube.
 - The track list is now reused for three hours, so a mix stays put while you browse it. Playback is unaffected: The server asks for fresh tracks when it fills a queue, which bypasses the cache, so a dynamic playlist still gives you new music when you play it rather than when you look at it. Background: [#56](https://github.com/sproft/ytmusic-free-provider/issues/56).
@@ -482,6 +487,7 @@ YouTube Music's mixes, song radio and editorial playlists often pick a song's mu
 **Album release years, and how often this provider calls YouTube**
 - Catalogue lookups (albums, artists, tracks, playlists) are cached: albums and tracks for 30 days, artists for 7, song radio for 1 day, playlists for 3 hours. Nothing about a released album changes, and the previous behaviour of re-fetching on every render was both slow and a good way to get rate-limited.
 - Tracks now carry their album's release year. A track from a playlist or a search only tells us its album's id and name, so the year comes from an album lookup, which is affordable only because of the cache above: in steady state it costs nothing, and a cold cache costs one request per album rather than one per track. Bounded to 40 albums per call, 4 at a time.
+- A track's artists are looked up when you open or play it for the first time, so that their pages open from there: one request per artist, and one more when the track has several artists or a label uploaded it. This makes the first play of such a track start a second or two later.
 - **Radio and mix tracks have no album at all** in YouTube's response, so they get no year. Nothing can be cached or looked up to change that.
 - The year is the year of the *album entry the track was surfaced under*, not of the recording. A 1998 song on a 2025 compilation reads as 2025. Requested in [#53](https://github.com/sproft/ytmusic-free-provider/issues/53).
 
