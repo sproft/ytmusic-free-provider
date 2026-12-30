@@ -15,8 +15,8 @@ HASHFILE="/data/ytmusic_free.sha256"
 # --repo-owner/--ref so a fork self-updates from its own source.
 REPO_OWNER="sproft"
 REPO_NAME="ytmusic-free-provider"
-REF="v1.7.2"
-TARBALL_URL="https://codeload.github.com/sproft/ytmusic-free-provider/tar.gz/v1.7.2"
+REF="v1.7.3"
+TARBALL_URL="https://codeload.github.com/sproft/ytmusic-free-provider/tar.gz/v1.7.3"
 # 1 when the install resolved a release rather than being pinned with --ref. The
 # watcher then re-resolves the newest release on every poll, so a new release is
 # picked up instead of the tag being frozen at install time. A --ref install
@@ -24,7 +24,7 @@ TARBALL_URL="https://codeload.github.com/sproft/ytmusic-free-provider/tar.gz/v1.
 TRACK_RELEASES=1
 # The provider version baked into this image, reported on start so a bug report
 # can name it without digging through Music Assistant's own log.
-BUNDLED_VERSION="1.7.2"
+BUNDLED_VERSION="1.7.3"
 # How long to wait for the configured MA container to appear before logging a
 # loud ERROR. Catches the case where the installer's auto-detect fallback
 # baked in a container name that does not exist on this host (issue #11).
@@ -41,7 +41,7 @@ MA="$MA_DEFAULT"
 [ "$MA_CONTAINER" = "auto" ] || MA="$MA_CONTAINER"
 
 echo "[$(date)] Provider Watcher starting..."
-echo "[$(date)] Add-on 1.7.2, bundling provider $BUNDLED_VERSION from v1.7.2"
+echo "[$(date)] Add-on 1.7.3, bundling provider $BUNDLED_VERSION from v1.7.3"
 echo "[$(date)] Watching for container name: ${MA:-(found by name at runtime)}"
 
 if ! docker info > /dev/null 2>&1; then
