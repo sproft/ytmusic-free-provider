@@ -199,8 +199,9 @@ REQUIRED_STREAM_DETAILS_FIELDS: tuple[str, ...] = (
 # ``StreamType`` members the provider names. CUSTOM is the one playback stands
 # on: googlevideo refuses the unbounded fetches ffmpeg makes (bounded-Range
 # enforcement, 2026-08), so the provider streams the audio itself through
-# ``get_audio_stream``, and that hook is only ever called for CUSTOM.
-REQUIRED_STREAM_TYPE_MEMBERS: tuple[str, ...] = ("CUSTOM",)
+# ``get_audio_stream``, and that hook is only ever called for CUSTOM. HTTP is
+# the opt-in fast-start route, where ffmpeg opens the HLS playlist itself.
+REQUIRED_STREAM_TYPE_MEMBERS: tuple[str, ...] = ("CUSTOM", "HTTP")
 
 # Names for "this url is not fetchable until T". Upstream has none of them, and
 # that absence is load-bearing: it is why the provider sits out YouTube's

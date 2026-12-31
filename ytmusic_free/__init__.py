@@ -183,6 +183,16 @@ STREAM_YIELD_SIZE = 64 * 1024
 # and the failure. Failing at once at least skips to the next track promptly.
 MAX_PREROLL_WAIT = 45.0
 
+# The opt-in fast start (CONF_FAST_SONG_START). The visionos client's format
+# 234 is HLS AAC with no pre-roll window, so ffmpeg can open its playlist at
+# once instead of sitting out the tv_samsung client's ad window. It is a
+# different trade than the usual stream, so it stays off unless asked for.
+FAST_STREAM_LOOKUP_TIMEOUT = 5.0
+FAST_STREAM_CHECK_TIMEOUT = 3.0
+FAST_STREAM_FORMAT_ID = "234"
+FAST_STREAM_MAX_FAILURES = 3
+FAST_STREAM_PAUSE_SECONDS = 30 * 60
+
 # The oldest yt-dlp that can still stream at all. YouTube killed the
 # android_vr client on 2026-08-17: its URLs serve at most ~1 MiB in total and
 # then answer 403 to every request, bounded or not, paced or not (all of it
@@ -514,6 +524,7 @@ CONF_REPORT_HISTORY = "report_history"
 CONF_LANGUAGE = "language"
 CONF_LOCATION = "location"
 CONF_PREFER_OFFICIAL_AUDIO = "prefer_official_audio"
+CONF_FAST_SONG_START = "fast_song_start"
 
 # Seconds a track has to play before it counts as listened; shorter plays are skips.
 HISTORY_MIN_SECONDS = 30
@@ -1599,6 +1610,18 @@ def _build_config_entries() -> tuple[ConfigEntry, ...]:
             "48 kbps AAC stream. Leave enabled unless you have a specific reason not to.",
         ),
         ConfigEntry(
+            key=CONF_FAST_SONG_START,
+            type=ConfigEntryType.BOOLEAN,
+            label="Start songs faster",
+            default_value=False,
+            required=False,
+            description="Start most songs in one to two seconds instead of about seven, by "
+            "using a stream without YouTube's pre-roll ad window. It is AAC at about 130 kbps, "
+            "even with the highest audio quality preferred; the usual stream is mostly Opus "
+            "at about 130 to 160 kbps. If it is not available, the song plays the usual way. "
+            "Off by default.",
+        ),
+        ConfigEntry(
             key=CONF_PREFER_OFFICIAL_AUDIO,
             type=ConfigEntryType.BOOLEAN,
             label="Prefer official audio over music videos",
@@ -1781,6 +1804,12 @@ class YoutubeMusicFreeProvider(MusicProvider):
     # The "Prefer official audio over music videos" option (issue #124). Opt-in:
     # off, no list is touched and not one extra request is made.
     _prefer_official_audio: bool = False
+    # The "Start songs faster" option. Opt-in: off, every track takes the usual
+    # path. Failures and the pause after them are per instance, like the cookie
+    # window above, so one instance's broken client cannot slow another's.
+    _fast_song_start: bool = False
+    _fast_stream_failures: int = 0
+    _fast_stream_paused_until: float = 0.0
     # These are likewise instance-only. In particular, a class-level cache
     # would leak one account's resolutions into another provider instance.
     _audio_replacement_cache: OrderedDict[
@@ -1830,6 +1859,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
         self._prefer_quality = True if prefer_quality is None else bool(prefer_quality)
         self._sync_uploads = bool(self.config.get_value(CONF_SYNC_UPLOADS))
         self._prefer_official_audio = bool(self.config.get_value(CONF_PREFER_OFFICIAL_AUDIO))
+        self._fast_song_start = bool(self.config.get_value(CONF_FAST_SONG_START))
+        self._fast_stream_failures = 0
+        self._fast_stream_paused_until = 0.0
         # Before any client is built: _create_ytmusic_client and
         # _build_auth_headers both read the locale.
         self._language, self._location = await asyncio.to_thread(self._configured_locale)
@@ -4278,6 +4310,19 @@ class YoutubeMusicFreeProvider(MusicProvider):
         if media_type == MediaType.PODCAST_EPISODE or PODCAST_EPISODE_SPLITTER in item_id:
             _, stream_id = _split_episode_id(item_id)
         video_id, start, end = _split_track_id(stream_id)
+        if (
+            self._fast_song_start
+            and media_type == MediaType.TRACK
+            and start is None
+            and end is None
+            and video_id not in self._uploads_by_video
+            and time.monotonic() >= self._cookie_playback_until
+        ):
+            if fast_details := await self._try_fast_stream_details(item_id, video_id):
+                if self._report_history:
+                    # Same marking as the usual path below.
+                    self._history_streamed[video_id] = time.monotonic()
+                return fast_details
         stream_format = await self._get_stream_format(video_id)
         self.logger.debug(
             "Resolved stream format '%s' for track %s", stream_format.get("format"), video_id
@@ -5673,6 +5718,114 @@ class YoutubeMusicFreeProvider(MusicProvider):
         it is _drop_ai_items with nothing but tracks in it.
         """
         return self._drop_ai_items(tracks, source)
+
+    def _lookup_fast_format(self, video_id: str) -> dict[str, Any] | None:
+        """Return the visionos HLS audio format for ``video_id``, or None.
+
+        Runs in a worker thread via ``asyncio.to_thread``. Only format 234
+        counts: it is the AAC stream with no pre-roll window; the other
+        visionos HLS format is only about 50 kbps.
+        """
+        if self._yt_dlp_module is None:
+            self._yt_dlp_module = importlib.import_module("yt_dlp")
+        yt_dlp = self._yt_dlp_module
+        with yt_dlp.YoutubeDL(
+            {
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": FAST_STREAM_LOOKUP_TIMEOUT,
+                "extractor_args": {
+                    "youtube": {
+                        "player_client": ["visionos"],
+                        "skip": ["translated_subs", "dash"],
+                    }
+                },
+            }
+        ) as ydl:
+            info = ydl.extract_info(f"{YTM_DOMAIN}/watch?v={video_id}", download=False)
+        for fmt in (info or {}).get("formats") or []:
+            if str(fmt.get("format_id")) == FAST_STREAM_FORMAT_ID and str(
+                fmt.get("protocol", "")
+            ).startswith("m3u8"):
+                return fmt if (fmt.get("available_at") or 0) <= time.time() + 0.5 else None
+        return None
+
+    async def _try_fast_stream_details(
+        self, item_id: str, video_id: str
+    ) -> StreamDetails | None:
+        """Stream details via the visionos HLS playlist, or None for the usual path.
+
+        Any failure falls back: a track must never fail because this route
+        broke. Repeated failures pause the route so a broken client does not
+        slow every song; a video that is simply unavailable says nothing
+        about the route, so it does not count.
+        """
+        if time.monotonic() < self._fast_stream_paused_until:
+            return None
+        try:
+            fmt = await asyncio.wait_for(
+                asyncio.to_thread(self._lookup_fast_format, video_id),
+                FAST_STREAM_LOOKUP_TIMEOUT,
+            )
+            if fmt is None:
+                raise LookupError("no ungated visionos HLS audio format")
+            url = fmt["url"]
+            user_agent = (fmt.get("http_headers") or {}).get("User-Agent", "")
+            # Imported here rather than at module scope, as in
+            # _refresh_remote_blocklist: aiohttp is guaranteed inside Music
+            # Assistant but is not a declared test dependency.
+            aiohttp = importlib.import_module("aiohttp")
+            async with self.mass.http_session.get(
+                url,
+                headers={"User-Agent": user_agent},
+                timeout=aiohttp.ClientTimeout(total=FAST_STREAM_CHECK_TIMEOUT),
+            ) as response:
+                playlist = await response.text()
+                if response.status != 200 or "#EXT-X-ENDLIST" not in playlist:
+                    raise ValueError(f"playlist answered {response.status}")
+        except Exception as err:  # noqa: BLE001 - the usual path is always there
+            if "unavailable" not in str(err).lower():
+                self._fast_stream_failures += 1
+                if self._fast_stream_failures >= FAST_STREAM_MAX_FAILURES:
+                    self._fast_stream_failures = 0
+                    self._fast_stream_paused_until = (
+                        time.monotonic() + FAST_STREAM_PAUSE_SECONDS
+                    )
+            self.logger.info(
+                "Fast start failed for %s, using the usual stream: %r", video_id, err
+            )
+            return None
+        self._fast_stream_failures = 0
+        self._fast_stream_paused_until = 0.0
+        audio_format = AudioFormat(
+            content_type=ContentType.AAC, sample_rate=44100, channels=2, bit_rate=130
+        )
+        if (abr := fmt.get("abr")) is not None:
+            with suppress(ValueError, TypeError):
+                audio_format.bit_rate = int(float(abr))
+        if (asr := fmt.get("asr")) is not None:
+            with suppress(ValueError, TypeError):
+                audio_format.sample_rate = int(asr)
+        if (channels := fmt.get("audio_channels")) is not None:
+            with suppress(ValueError, TypeError):
+                audio_format.channels = int(channels)
+        if expire := re.search(r"/expire/(\d+)", url):
+            expiration = int(expire[1]) - int(time.time())
+        else:
+            expiration = DEFAULT_STREAM_URL_EXPIRATION
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            audio_format=audio_format,
+            # HTTP, not CUSTOM: ffmpeg opens the playlist itself, with the
+            # User-Agent that minted it, so get_audio_stream is not involved.
+            stream_type=StreamType.HTTP,
+            path=url,
+            can_seek=True,
+            allow_seek=True,
+            expiration=expiration,
+            extra_input_args=["-user_agent", user_agent],
+        )
 
     async def _get_stream_format(self, item_id: str) -> dict[str, Any]:
         """Extract the best audio stream URL via yt-dlp.
