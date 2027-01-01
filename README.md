@@ -471,8 +471,12 @@ YouTube Music's mixes, song radio and editorial playlists often pick a song's mu
 
 **Opening an artist from a track shows an empty page**
 - Fixed in versions after 1.7.2. The track page and the Now Playing screen linked every artist to a placeholder that has only a name, and listed several artists as one.
-- A track that is already in your library keeps the old link until you choose **Refresh item** in its menu.
+- A track that is already in your library keeps the old link until you choose **Refresh item** in its menu. In one of Music Assistant's own playlists, remove the track and add it again.
 - The page stays empty for most videos that users uploaded, such as concert recordings: YouTube Music has no artist page for their channels.
+
+**A song shows its video ID instead of its title, or an artist page has no albums**
+- Fixed in versions after 1.7.3. When YouTube Music did not answer a request, the provider returned what it had, such as the video ID as the title, and the server kept that for up to 30 days. It now asks again the next time.
+- A song you added while this was the case keeps the wrong title. In your library, choose **Refresh item** in its menu. In one of Music Assistant's own playlists, remove the song and add it again.
 
 **Mixes look different every time I open them**
 - Fixed in current versions. Auto-generated playlists (My Supermix, Discover Mix, song radio) come from YouTube's watch endpoint, which builds a new list on every request: two consecutive calls for the same mix returned 147 tracks each with nothing in common. Nothing was cached, so the playlist you were looking at was regenerated on each render, and every render cost a request to YouTube.

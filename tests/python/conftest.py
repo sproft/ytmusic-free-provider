@@ -478,14 +478,18 @@ def _install_music_assistant() -> None:
         which the unit suite does not have, and every other test here wants the
         undecorated behaviour anyway. What it does do is record the arguments on
         the wrapped function, so a test can assert the decorator is applied with
-        the intended lifetime rather than merely that the code still runs.
+        the intended lifetime rather than merely that the code still runs. It
+        also notes in the provider's ``cached_results`` what Music Assistant
+        would store: every result, and nothing when the method raises.
         """
         import functools
 
         def _decorator(func):
             @functools.wraps(func)
-            async def _wrapper(*args, **fn_kwargs):
-                return await func(*args, **fn_kwargs)
+            async def _wrapper(self, *args, **fn_kwargs):
+                result = await func(self, *args, **fn_kwargs)
+                getattr(self, "cached_results", {})[func.__name__, args] = result
+                return result
 
             _wrapper.__ma_cache__ = {"expiration": expiration, **kwargs}
             return _wrapper
@@ -520,4 +524,5 @@ def provider():
     instance._yt_dlp_module = None
     instance._prefer_quality = True
     instance._authenticated = False
+    instance.cached_results = {}
     return instance

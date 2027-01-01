@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from functools import partial
+from functools import partial, wraps
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
@@ -280,7 +280,8 @@ ARTIST_CACHE_TTL = 7 * 24 * 3600
 # keep their warm cache; the short-lived caches turn over on their own.
 # 2: THUMB fallback for video uploads (issue #90).
 # 3: get_track links the artists to their pages (issue #135).
-TRACK_CACHE_VERSION = "3"
+# 4: drop what failed requests had left behind, such as songs named after their video id.
+TRACK_CACHE_VERSION = "4"
 
 # Stored as the cache checksum on get_artist_albums. Music Assistant treats an
 # entry whose checksum differs as a miss, so bumping this when a change alters
@@ -290,7 +291,8 @@ TRACK_CACHE_VERSION = "3"
 # lookups never read them.
 # 2: list each release shelf in full instead of its preview, singles and EPs
 #    included (issue #109).
-ARTIST_ALBUMS_CACHE_VERSION = "2"
+# 3: drop the empty lists failed requests had left behind.
+ARTIST_ALBUMS_CACHE_VERSION = "3"
 
 # The shelves of an artist page that hold releases, in the order the releases
 # are listed. get_artist embeds a preview of about ten items per shelf. A shelf
@@ -713,6 +715,41 @@ _YT_TRIM_RE = re.compile(r"@\s*([0-9hms:.]*)\s*-\s*([0-9hms:.]*)\s*$", re.I)
 # "1:02:03") or unit form ("1m30s", "2h", "90s").
 _TS_CLOCK_RE = re.compile(r"^\d+(?::\d{1,2}){0,2}(?:\.\d+)?$")
 _TS_UNIT_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$", re.I)
+
+
+class _LookupFailed(Exception):
+    """A lookup without a usable answer. Carries what its caller gets instead."""
+
+    def __init__(self, stand_in: Any) -> None:
+        super().__init__("no usable answer from YouTube Music")
+        self.stand_in = stand_in
+
+
+def _cache_answers(expiration: int, **options: Any) -> Callable[[Any], Any]:
+    """Apply ``use_cache`` to a lookup, but not to what it falls back to when it fails.
+
+    Music Assistant caches whatever a method returns. One failed request therefore left a
+    song named after its video id for 30 days, or an artist page without albums for 7, and
+    it replaced the good entry that a background refresh was meant to renew. Nothing is
+    cached when the method raises, so a failed lookup raises ``_LookupFailed`` and the
+    caller gets its stand-in from here.
+    """
+
+    def _decorator(lookup: Any) -> Any:
+        cached = use_cache(expiration, **options)(lookup)
+
+        @wraps(cached)
+        async def _wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return await cached(self, *args, **kwargs)
+            except _LookupFailed as err:
+                # Callers that ask at the same time get the same exception, and Music
+                # Assistant changes the items it is handed.
+                return copy.deepcopy(err.stand_in)
+
+        return _wrapper
+
+    return _decorator
 
 
 def _parse_timestamp(value: str) -> int | None:
@@ -3111,7 +3148,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 )
         return results
 
-    @use_cache(CATALOG_CACHE_TTL, allow_expired_cache=True, cache_checksum=TRACK_CACHE_VERSION)
+    @_cache_answers(
+        CATALOG_CACHE_TTL, allow_expired_cache=True, cache_checksum=TRACK_CACHE_VERSION
+    )
     async def get_track(self, prov_track_id: str) -> Track:
         """Get full track details by id.
 
@@ -3129,28 +3168,37 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 return self._apply_trim(
                     self._parse_upload_track(upload), prov_track_id, start, end
                 )
+        track = self._minimal_track(prov_track_id)
+        failure: Exception | None = None
         try:
             track_obj = await asyncio.to_thread(self._ytmusic.get_song, video_id)
             video_details = track_obj.get("videoDetails", {}) if track_obj else {}
             if video_details:
+                artists, failure = await self._song_artists(video_id, video_details)
                 normalized = {
                     "videoId": video_details.get("videoId", video_id),
                     "title": video_details.get("title", video_id),
                     "duration_seconds": video_details.get("lengthSeconds"),
-                    "artists": await self._song_artists(video_id, video_details),
+                    "artists": artists,
                     "thumbnails": video_details.get("thumbnail", {}).get("thumbnails", []),
                     "isAvailable": True,
                 }
-                track = self._parse_track(normalized)
-                return self._apply_trim(track, prov_track_id, start, end)
-        except Exception as e:
-            self.logger.debug("get_song failed for %s: %s", video_id, e)
-        return self._minimal_track(prov_track_id)
+                track = self._apply_trim(
+                    self._parse_track(normalized), prov_track_id, start, end
+                )
+                if failure is None:
+                    return track
+        except Exception as err:
+            self.logger.debug("get_song failed for %s: %s", video_id, err)
+            failure = err
+        raise _LookupFailed(track) from failure
 
     async def _song_artists(
         self, video_id: str, video_details: dict[str, Any]
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], Exception | None]:
         """Return a song's artists, with an id only for those that have an artist page.
+
+        Comes with the error when a request failed. The artists are a stand-in then.
 
         Music Assistant drops an artist that ``get_artist`` cannot resolve, and it refuses
         to add a track without artists to the library. The channel of a user's upload has
@@ -3165,11 +3213,13 @@ class YoutubeMusicFreeProvider(MusicProvider):
         """
         author = video_details.get("author") or "Unknown"
         channel = {"name": author, "id": video_details.get("channelId")}
-        page = await self._artist_page(channel["id"])
-        if page and page.name.casefold() == author.casefold():
-            return [channel]
-        if video_details.get("musicVideoType") not in (None, VIDEO_TYPE_UGC):
-            try:
+        page: Artist | None = None
+        failure: Exception | None = None
+        try:
+            page = await self._artist_page(channel["id"])
+            if page and page.name.casefold() == author.casefold():
+                return [channel], None
+            if video_details.get("musicVideoType") not in (None, VIDEO_TYPE_UGC):
                 watch_playlist = await asyncio.to_thread(
                     self._ytmusic.get_watch_playlist, videoId=video_id, limit=1
                 )
@@ -3188,10 +3238,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     return [
                         artist if linked else {**artist, "id": f"unknown_{artist['name']}"}
                         for artist, linked in zip(artists, pages, strict=True)
-                    ]
-            except Exception as err:  # noqa: BLE001 - the name alone still makes a track
-                self.logger.debug("no artists from the watch queue for %s: %s", video_id, err)
-        return [channel if page else {"name": author, "id": None}]
+                    ], None
+        except Exception as err:  # noqa: BLE001 - the name alone still makes a track
+            self.logger.debug("could not look up the artists of %s: %s", video_id, err)
+            failure = err
+        return [channel if page else {"name": author, "id": None}], failure
 
     async def _artist_page(self, artist_id: str | None) -> Artist | None:
         """Return the artist behind an id, or None when it has no artist page."""
@@ -3199,7 +3250,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
             return None
         try:
             return await self.get_artist(artist_id)
-        except MediaNotFoundError:
+        except MediaNotFoundError as err:
+            # ytmusicapi raises a KeyError for a channel without an artist page. Any other
+            # error, such as a timeout, leaves open whether there is one.
+            if err.__cause__ is not None and not isinstance(err.__cause__, KeyError):
+                raise
             return None
 
     def _apply_trim(
@@ -3297,11 +3352,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
         return isinstance(prov_artist_id, str) and prov_artist_id.startswith("UC")
 
     async def _fetch_artist_obj(self, prov_artist_id: str) -> dict | None:
-        """Fetch the raw YTM artist object, or None if the id can't resolve.
+        """Fetch the raw YTM artist object, or None if the id has no artist page.
 
-        Returns None for non-channel ids and for YTM errors (e.g. the HTTP 400
-        a malformed id triggers), so callers degrade to an empty result instead
-        of raising a raw HTTP error.
+        Any other error (a timeout, or the HTTP 400 a malformed id triggers) is raised as
+        a failed lookup, so callers degrade to an empty result instead of raising a raw
+        HTTP error.
         """
         if not self._looks_like_channel_id(prov_artist_id):
             return None
@@ -3309,7 +3364,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
             return await asyncio.to_thread(self._ytmusic.get_artist, prov_artist_id)
         except Exception as err:  # noqa: BLE001
             self.logger.debug("get_artist failed for %s: %s", prov_artist_id, err)
-            return None
+            if isinstance(err, KeyError):  # no artist page, see _artist_page
+                return None
+            raise _LookupFailed([]) from err
 
     @use_cache(ARTIST_CACHE_TTL, allow_expired_cache=True)
     async def get_artist(self, prov_artist_id: str) -> Artist:
@@ -3396,7 +3453,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
             provider_mappings={mapping},
         )
 
-    @use_cache(
+    @_cache_answers(
         ARTIST_CACHE_TTL,
         allow_expired_cache=True,
         cache_checksum=ARTIST_ALBUMS_CACHE_VERSION,
@@ -3487,7 +3544,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
             return [dict(item) for item in preview]
         return _merge_artist_shelf(full or [], preview)
 
-    @use_cache(ARTIST_CACHE_TTL, allow_expired_cache=True, cache_checksum=TRACK_CACHE_VERSION)
+    @_cache_answers(
+        ARTIST_CACHE_TTL, allow_expired_cache=True, cache_checksum=TRACK_CACHE_VERSION
+    )
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
         """Get a list of most popular tracks for the given artist."""
         if prov_artist_id.startswith(UPLOAD_ARTIST_ID_PREFIX):
@@ -3500,7 +3559,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 )
             except Exception as err:  # noqa: BLE001 - degrade to an empty page
                 self.logger.debug("get_library_upload_artist failed for %s: %s", prov_artist_id, err)
-                return []
+                raise _LookupFailed([]) from err
             tracks = []
             for song in songs or []:
                 with suppress(InvalidDataError, KeyError, TypeError):
@@ -3512,6 +3571,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
         songs = artist_obj.get("songs", {})
         if songs.get("browseId"):
             playlist_tracks = await self.get_playlist_tracks(songs["browseId"])
+            if not playlist_tracks:
+                # The artist page lists songs, so this stands in for a failed lookup.
+                raise _LookupFailed([])
             return playlist_tracks[:25]
         return []
 
@@ -3767,7 +3829,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
         result = self._drop_ai_tracks(result, f"mix {playlist_id}")
         return result or None
 
-    @use_cache(
+    @_cache_answers(
         PLAYLIST_TRACKS_CACHE_TTL,
         allow_expired_cache=True,
         cache_checksum=PLAYLIST_CACHE_VERSION,
@@ -3940,10 +4002,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 if radio_tracks is not None:
                     return radio_tracks
             if prefer_atv:
-                return await self._get_playlist_tracks_via_ytdlp(
+                tracks = await self._get_playlist_tracks_via_ytdlp(
                     prov_playlist_id, prefer_atv=True
                 )
-            return await self._get_playlist_tracks_via_ytdlp(prov_playlist_id)
+            else:
+                tracks = await self._get_playlist_tracks_via_ytdlp(prov_playlist_id)
+            if not tracks:
+                raise _LookupFailed([]) from err
+            return tracks
 
     async def _editorial_watch_hints(self, playlist_id: str) -> dict[str, dict[str, Any]]:
         """Map video id to its watch-queue entry for an editorial playlist.
@@ -4219,7 +4285,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 pass
         return result
 
-    @use_cache(SIMILAR_TRACKS_CACHE_TTL, allow_expired_cache=True)
+    @_cache_answers(SIMILAR_TRACKS_CACHE_TTL, allow_expired_cache=True)
     async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
         """Return a dynamic list of tracks based on the provided track (song radio).
 
@@ -4243,7 +4309,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
             # the log at default level is exactly what made issue #47 take
             # months to pin down.
             self.logger.warning("get_watch_playlist failed for %s: %s", video_id, err)
-            return []
+            raise _LookupFailed([]) from err
         if not watch_playlist or "tracks" not in watch_playlist:
             return []
         tracks_raw = watch_playlist["tracks"]
