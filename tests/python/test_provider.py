@@ -4540,6 +4540,115 @@ def test_album_and_artist_caches_survive_a_track_parser_bump(method):
     assert "cache_checksum" not in args
 
 
+@pytest.mark.parametrize(
+    ("method", "item_id", "unanswered"),
+    [
+        ("get_track", "song", "get_song"),
+        ("get_track", "song", "get_artist"),
+        ("get_track", "duet", "get_watch_playlist"),
+        ("get_artist_albums", "UCamenra", "get_artist"),
+        ("get_artist_toptracks", "UCamenra", "get_artist"),
+        ("get_artist_toptracks", "UCamenra", "get_playlist"),
+        ("get_artist_toptracks", f"{ytm.UPLOAD_ARTIST_ID_PREFIX}_1", "get_library_upload_artist"),
+        ("get_similar_tracks", "song", "get_watch_playlist"),
+        ("get_playlist_tracks", "PLsongs", "get_playlist"),
+    ],
+)
+def test_a_failed_request_is_not_cached(provider, method, item_id, unanswered):
+    """One failed request left a song named after its video id for 30 days.
+
+    Music Assistant caches whatever a lookup returns. What a lookup falls back to was kept
+    like an answer, and replaced the good entry that a background refresh was to renew.
+    """
+    artists = [{"name": "Amenra", "id": "UCamenra"}]
+    songs = [{"videoId": "song", "title": "Song", "artists": artists}]
+    provider._authenticated = True
+    # yt-dlp, which a playlist falls back to, has no connection either.
+    provider._yt_dlp_module = MagicMock()
+    youtube_dl = provider._yt_dlp_module.YoutubeDL.return_value.__enter__.return_value
+    youtube_dl.extract_info.side_effect = OSError("no connection")
+    client = provider._ytmusic = MagicMock()
+    client.get_song.side_effect = lambda video_id: {
+        "videoDetails": {
+            "videoId": video_id,
+            "title": "Song",
+            "author": {"song": "Amenra", "duet": "Amenra & Guest"}[video_id],
+            "channelId": "UCamenra",
+            "musicVideoType": "MUSIC_VIDEO_TYPE_ATV",
+        }
+    }
+    client.get_artist.return_value = {
+        "name": "Amenra",
+        "albums": {"results": [{"browseId": "MPREb_1", "title": "Album"}]},
+        "songs": {"browseId": "VLsongs"},
+    }
+    client.get_watch_playlist.return_value = {
+        "tracks": [*songs, {"videoId": "duet", "artists": [*artists, {"name": "Guest"}]}]
+    }
+    client.get_playlist.return_value = {"tracks": songs}
+    client.get_library_upload_artist.return_value = songs
+
+    def look_up():
+        found = asyncio.run(getattr(provider, method)(item_id))
+        items = found if isinstance(found, list) else [found]
+        return [(item.name, [artist.item_id for artist in item.artists]) for item in items]
+
+    answer = look_up()
+    assert answer
+    assert provider.cached_results.pop((method, (item_id,)))
+
+    getattr(client, unanswered).side_effect = OSError("no connection")
+    assert look_up() != answer
+    assert (method, (item_id,)) not in provider.cached_results
+
+
+@pytest.mark.parametrize(
+    ("method", "item_id"),
+    [
+        ("get_track", "upload"),
+        ("get_artist_albums", "UCuploader"),
+        ("get_artist_toptracks", "UCuploader"),
+    ],
+)
+def test_a_channel_without_an_artist_page_is_cached(provider, method, item_id):
+    """That is an answer, which ytmusicapi gives as a KeyError.
+
+    Most videos that users uploaded come from such a channel, and asking again each time
+    one is played would not change it.
+    """
+    client = provider._ytmusic = MagicMock()
+    client.get_song.return_value = {
+        "videoDetails": {
+            "videoId": "upload",
+            "title": "Concert",
+            "author": "Uploader",
+            "channelId": "UCuploader",
+            "musicVideoType": "MUSIC_VIDEO_TYPE_UGC",
+        }
+    }
+    client.get_artist.side_effect = KeyError("musicImmersiveHeaderRenderer")
+
+    asyncio.run(getattr(provider, method)(item_id))
+
+    assert (method, (item_id,)) in provider.cached_results
+
+
+def test_callers_that_share_a_failed_lookup_get_their_own_stand_in():
+    """Music Assistant raises one exception for all who asked at the same time.
+
+    It also changes the items it is handed, so they must not be the same objects.
+    """
+    shared = ytm._LookupFailed(["stand-in"])
+
+    class Provider:
+        @ytm._cache_answers(60)
+        async def look_up(self):
+            raise shared
+
+    asyncio.run(Provider().look_up()).clear()
+    assert asyncio.run(Provider().look_up()) == ["stand-in"]
+
+
 def test_similar_tracks_cache_is_shorter_than_the_catalog_one():
     """Song radio is meant to differ each time; an album's year is not."""
     assert ytm.SIMILAR_TRACKS_CACHE_TTL < ytm.CATALOG_CACHE_TTL
@@ -4810,6 +4919,12 @@ def test_get_track_normalizes_video_details(provider):
             [("Calvin Harris", "UCcalvin"), ("Dua Lipa", "UCdua"), ("Guest", None)],
             "UCcalvin UCdua unknown_Guest",
         ),
+        (
+            "ATV",
+            ("Calvin Harris & Guest", "UCcalvin"),
+            [("Calvin Harris", "UCcalvin"), ("Guest", "no channel id")],
+            "UCcalvin unknown_Guest",
+        ),
         ("OMV", ("Spektrem", "UClabel"), [("Spektrem", "UCspektrem")], "UCspektrem"),
         ("UGC", ("Uploader", "UCuploader"), None, "unknown_Uploader"),
         ("OFFICIAL_SOURCE_MUSIC", ("Singer", "UCradio"), [("Radio", "UCradio")], "unknown_Singer"),
@@ -4820,6 +4935,7 @@ def test_get_track_normalizes_video_details(provider):
         "one-artist",
         "several-artists",
         "one-without-a-link",
+        "one-with-an-unusable-id",
         "uploaded-by-a-label",
         "uploaded-by-a-user",
         "no-artist-page-anywhere",

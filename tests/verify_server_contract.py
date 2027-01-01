@@ -25,13 +25,15 @@ whole premise is that the server package is stubbed out.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 import typing
+from types import SimpleNamespace
 
 # Parameters of ``music_assistant.controllers.cache.use_cache`` that the provider
-# passes. It decorates twelve methods, every one of them as
-# ``@use_cache(<int>, allow_expired_cache=True)``. Six also pass
+# passes. It decorates twelve methods, five of them through ``_cache_answers``,
+# every one of them as ``@use_cache(<int>, allow_expired_cache=True)``. Six also pass
 # ``cache_checksum``: the three long-lived lookups that return tracks, so a
 # parser change can retire their 30-day entries (issue #90), the home feed, so
 # a change of its row limit retires the shorter feed (issue #96), and the two
@@ -116,6 +118,7 @@ def main() -> None:
     check_ytmusicapi_contract()
     check_auth_notice_contract()
     check_cache_contract()
+    check_failed_lookups_stay_uncached(provider)
     check_metadata_languages(provider)
     print("server contract ok")
 
@@ -310,6 +313,54 @@ def check_cache_contract() -> None:
                 f"CacheController.{name} no longer takes the provider's call: {err}"
             ) from err
     print("cache contract ok")
+
+
+def check_failed_lookups_stay_uncached(provider) -> None:
+    """Fail when use_cache starts to store something for a method that raises.
+
+    _cache_answers relies on it to keep the stand-in for a missing answer out of the
+    cache, where it would stay for up to 30 days. The unit suite cannot tell, because its
+    use_cache is a stand-in too.
+    """
+    stored: list[object] = []
+    tasks: list[asyncio.Task] = []
+
+    class Cache:
+        async def get(self, *args, **kwargs):  # noqa: ARG002 - Music Assistant 2.9
+            return None
+
+        async def get_with_freshness(self, *args, **kwargs):  # noqa: ARG002
+            return None, False, False
+
+        async def set(self, key, data, **kwargs):  # noqa: ARG002
+            stored.append(data)
+
+    def create_task(coroutine, **kwargs):  # noqa: ARG001
+        tasks.append(asyncio.ensure_future(coroutine))
+        return tasks[-1]
+
+    class Lookups:
+        domain = instance_id = "ytmusic_free--contract"
+        mass = SimpleNamespace(cache=Cache(), create_task=create_task)
+
+        @provider._cache_answers(60, allow_expired_cache=True, cache_checksum="1")
+        async def look_up(self, item_id: str) -> list[str]:
+            if item_id == "unanswered":
+                raise provider._LookupFailed(["stand-in"])
+            return ["answer"]
+
+    async def look_up_both() -> list[list[str]]:
+        results = [await Lookups().look_up(item_id) for item_id in ("unanswered", "answered")]
+        while tasks:
+            await tasks.pop()
+        return results
+
+    results = asyncio.run(look_up_both())
+    if results != [["stand-in"], ["answer"]] or stored != [["answer"]]:
+        raise SystemExit(
+            f"failed lookups no longer stay out of the cache: got {results}, stored {stored}"
+        )
+    print("failed lookups stay uncached ok")
 
 
 def check_metadata_languages(provider) -> None:
