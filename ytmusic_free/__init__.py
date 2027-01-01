@@ -183,6 +183,18 @@ STREAM_YIELD_SIZE = 64 * 1024
 # and the failure. Failing at once at least skips to the next track promptly.
 MAX_PREROLL_WAIT = 45.0
 
+# The visionos client serves the usual audio-only files with no pre-roll
+# window, so it is asked first and a track starts in a second or two. Anything
+# short of that (error, no good format, a window after all) goes to yt-dlp's
+# default lookup, and after a few failures in a row it is left alone for a while.
+FAST_LOOKUP_TIMEOUT = 8.0
+FAST_LOOKUP_MIN_ABR = 100
+FAST_LOOKUP_MAX_FAILURES = 3
+FAST_LOOKUP_PAUSE_SECONDS = 30 * 60
+VIDEO_GONE_PATTERN = re.compile(
+    r"video (is )?(unavailable|private|not available)|private video", re.IGNORECASE
+)
+
 # The oldest yt-dlp that can still stream at all. YouTube killed the
 # android_vr client on 2026-08-17: its URLs serve at most ~1 MiB in total and
 # then answer 403 to every request, bounded or not, paced or not (all of it
@@ -1818,6 +1830,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
     # The "Prefer official audio over music videos" option (issue #124). Opt-in:
     # off, no list is touched and not one extra request is made.
     _prefer_official_audio: bool = False
+    # Per instance, like the cookie window above.
+    _fast_lookup_failures: int = 0
+    _fast_lookup_paused_until: float = 0.0
     # These are likewise instance-only. In particular, a class-level cache
     # would leak one account's resolutions into another provider instance.
     _audio_replacement_cache: OrderedDict[
@@ -5740,6 +5755,74 @@ class YoutubeMusicFreeProvider(MusicProvider):
         """
         return self._drop_ai_items(tracks, source)
 
+    def _lookup_fast_format(self, video_id: str) -> dict[str, Any] | None:
+        """Ask only the visionos client, anonymously, for an audio-only file.
+
+        Runs in a worker thread. Picks by the same preference as the usual
+        lookup, and returns None for anything that is not good enough.
+        """
+        if self._yt_dlp_module is None:
+            self._yt_dlp_module = importlib.import_module("yt_dlp")
+        with self._yt_dlp_module.YoutubeDL(
+            {
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": FAST_LOOKUP_TIMEOUT,
+                "extractor_args": {
+                    "youtube": {
+                        "player_client": ["visionos"],
+                        "skip": ["translated_subs", "dash"],
+                    }
+                },
+            }
+        ) as ydl:
+            info = ydl.extract_info(f"{YTM_DOMAIN}/watch?v={video_id}", download=False)
+            formats = [
+                f
+                for f in (info or {}).get("formats") or []
+                if f.get("vcodec") == "none"
+                and f.get("protocol") == "https"
+                and (f.get("abr") or 0) >= FAST_LOOKUP_MIN_ABR
+            ]
+            if not formats:
+                return None
+            selector = ydl.build_format_selector(
+                "bestaudio" if self._prefer_quality else "bestaudio[ext=m4a]/bestaudio"
+            )
+            fmt = next(selector({"formats": formats}), None)
+        if fmt is None or _preroll_wait_seconds(fmt):
+            return None
+        return fmt
+
+    async def _try_fast_format(self, video_id: str) -> dict[str, Any] | None:
+        """Return a stream format with no wait, or None for the usual lookup."""
+        if time.monotonic() < self._fast_lookup_paused_until:
+            return None
+        reason = "no suitable audio format"
+        try:
+            fmt = await asyncio.wait_for(
+                asyncio.to_thread(self._lookup_fast_format, video_id), FAST_LOOKUP_TIMEOUT
+            )
+        except Exception as err:  # noqa: BLE001 - the usual lookup is always there
+            if VIDEO_GONE_PATTERN.search(str(err)):
+                return None  # says nothing about the client
+            fmt, reason = None, repr(err)
+        if fmt is not None:
+            self._fast_lookup_failures = 0
+            return fmt
+        self.logger.debug("Fast lookup failed for %s: %s", video_id, reason)
+        self._fast_lookup_failures += 1
+        if self._fast_lookup_failures >= FAST_LOOKUP_MAX_FAILURES:
+            self._fast_lookup_failures = 0
+            self._fast_lookup_paused_until = time.monotonic() + FAST_LOOKUP_PAUSE_SECONDS
+            self.logger.info(
+                "Fast lookup failed %d times in a row (%s); using the usual one for %d minutes",
+                FAST_LOOKUP_MAX_FAILURES,
+                reason,
+                FAST_LOOKUP_PAUSE_SECONDS // 60,
+            )
+        return None
+
     async def _get_stream_format(self, item_id: str) -> dict[str, Any]:
         """Extract the best audio stream URL via yt-dlp.
 
@@ -5916,6 +5999,13 @@ class YoutubeMusicFreeProvider(MusicProvider):
 
                 return stream_format
 
+        # Only where the usual lookup would be anonymous too.
+        signed_in = bool(self._authenticated and self._cookie) and (
+            video_id in self._uploads_by_video
+            or (self._cookie_playback_fallback and time.monotonic() < self._cookie_playback_until)
+        )
+        if not signed_in and (fast := await self._try_fast_format(video_id)):
+            return fast
         return await asyncio.to_thread(_extract)
 
     def _catalog_audio_format(self) -> AudioFormat:
