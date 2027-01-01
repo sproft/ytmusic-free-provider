@@ -526,3 +526,14 @@ def provider():
     instance._authenticated = False
     instance.cached_results = {}
     return instance
+
+
+@pytest.fixture(autouse=True)
+def _usual_lookup_only(monkeypatch):
+    """Keep tests that count yt-dlp calls on the usual lookup.
+
+    test_fast_lookup.py turns the visionos lookup back on.
+    """
+    from ytmusic_free import YoutubeMusicFreeProvider
+
+    monkeypatch.setattr(YoutubeMusicFreeProvider, "_fast_lookup_paused_until", float("inf"))

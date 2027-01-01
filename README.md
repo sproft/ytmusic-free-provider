@@ -362,14 +362,6 @@ YouTube Music's mixes, song radio and editorial playlists often pick a song's mu
 - It costs extra YouTube requests per track, at most 8 at a time, so these lists load more slowly the first time. Results are remembered for a day.
 - Changing the setting clears this provider's cached lookups, so it takes effect right away. Background: [#124](https://github.com/sproft/ytmusic-free-provider/issues/124).
 
-### Starting songs faster
-
-The usual stream comes with a pre-roll ad window, so a song can take about seven seconds to start. Turn on **Start songs faster** in the provider settings to use a stream without that window, which takes one to two seconds. Off by default.
-
-- It plays AAC at about 130 kbps, even with **Prefer highest audio quality** on. The usual stream is mostly Opus at about 130 to 160 kbps.
-- If the faster stream is not available, the song plays the usual way. After three failures in a row the provider stops trying for 30 minutes.
-- It does not apply to podcast episodes, trimmed tracks, your uploads, or while playback uses your browser cookie.
-
 ### Filtering out AI-generated music
 
 - Turn on **Filter AI-generated music** in the provider settings, then give it something to work with. The toggle on its own filters nothing.
